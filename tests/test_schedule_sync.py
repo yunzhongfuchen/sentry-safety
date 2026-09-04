@@ -42,6 +42,8 @@ DEFAULTS = {
     "use_vlm": True,
     "static_filter": True,
     "static_diff_threshold": 0.05,
+    "overlap_filter": False,
+    "overlap_iou_threshold": 0.2,
 }
 
 ROI = [[[0.1, 0.1], [0.5, 0.1], [0.5, 0.5], [0.1, 0.5]]]
@@ -90,6 +92,7 @@ def test_refresh_type_schedule_hot_updates_defaults(fake_registry):
     fake_registry.set_defaults(
         threshold=0.7, interval=2.0, use_vlm=False,
         verification_frame_count=3, verification_frame_interval=1.5,
+        overlap_filter=True, overlap_iou_threshold=0.4,
     )
     camera_manager = md.camera_manager
     synced = md.refresh_type_schedule("fire")
@@ -103,6 +106,8 @@ def test_refresh_type_schedule_hot_updates_defaults(fake_registry):
         assert s.use_vlm is False
         assert s.verification_frame_count == 3
         assert s.verification_frame_interval == 1.5
+        assert s.overlap_filter is True
+        assert s.overlap_iou_threshold == 0.4
         assert s.consecutive_count == 0
         assert s.sampling_active is False
         assert s.sampled_frame_count == 0

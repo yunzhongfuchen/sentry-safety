@@ -15,6 +15,7 @@ class FakeRegistry:
         "verification_frame_count": 1, "verification_frame_interval": 1.0,
         "consecutive_required": 3, "use_vlm": False,
         "static_filter": False, "static_diff_threshold": 0.02,
+        "overlap_filter": False, "overlap_iou_threshold": 0.2,
     }
     LABELS = {"fire": "明火", "sleep": "睡岗"}
 
@@ -174,3 +175,80 @@ def test_sleep_detection_uses_standard_logic_and_generic_reason():
     md._handle_standard_detection("cam1", "sleep", make_frame(), {"detected": False}, schedule)
     assert camera_manager.clear_detection_frames.called
     assert schedule.consecutive_count == 0
+
+
+def test_overlap_filter_resets_when_boxes_do_not_overlap():
+    """开启空间重叠验证后，连续采样帧的框完全不重叠时判为误检并重置进度"""
+    camera_manager = Mock()
+    md = MultiDetector(camera_manager=camera_manager, safety_detector=None, vlm_queue=None, strategy=None)
+    md.register_camera("cam1", {
+        "fire": {
+            "enabled": True, "verification_frame_count": 2,
+            "consecutive_required": 1, "overlap_filter": True,
+            "overlap_iou_threshold": 0.2,
+        },
+    })
+    schedule = md._schedules["cam1"]["fire"]
+    assert schedule.overlap_filter is True
+
+    # 第 1 帧框在左侧，第 2 帧框跳到右侧，IoU = 0
+    hit_left = {"detected": True, "boxes": [[0, 0, 10, 10]], "scores": [0.9], "max_confidence": 0.9}
+    hit_right = {"detected": True, "boxes": [[50, 50, 60, 60]], "scores": [0.9], "max_confidence": 0.9}
+
+    md._handle_standard_detection("cam1", "fire", make_frame(), hit_left, schedule, now=0)
+    assert schedule.sampled_frame_count == 1
+
+    md._handle_standard_detection("cam1", "fire", make_frame(), hit_right, schedule, now=1)
+    # 重叠过滤拦截：进度清零，不产生告警
+    assert schedule.consecutive_count == 0
+    assert schedule.sampling_active is False
+    assert schedule.sample_boxes == []
+    assert camera_manager.clear_detection_frames.called
+
+
+def test_overlap_filter_passes_when_boxes_overlap():
+    """连续采样帧的框 IoU 达标时正常完成采样轮"""
+    camera_manager = Mock()
+    camera_manager.get_detection_frames.return_value = []
+    md = MultiDetector(camera_manager=camera_manager, safety_detector=None, vlm_queue=None, strategy=None)
+    md.register_camera("cam1", {
+        "fire": {
+            "enabled": True, "verification_frame_count": 2,
+            "consecutive_required": 1, "overlap_filter": True,
+            "overlap_iou_threshold": 0.2,
+        },
+    })
+    schedule = md._schedules["cam1"]["fire"]
+
+    # 两帧框高度重叠（真实火灾位置固定）
+    hit1 = {"detected": True, "boxes": [[0, 0, 10, 10]], "scores": [0.9], "max_confidence": 0.9}
+    hit2 = {"detected": True, "boxes": [[1, 1, 11, 11]], "scores": [0.9], "max_confidence": 0.9}
+
+    md._handle_standard_detection("cam1", "fire", make_frame(), hit1, schedule, now=0)
+    md._handle_standard_detection("cam1", "fire", make_frame(), hit2, schedule, now=1)
+
+    # 采样轮正常完成，consecutive_required=1 已触发告警并重置计数
+    assert schedule.consecutive_count == 0
+    assert camera_manager.get_detection_frames.called
+
+
+def test_check_overlap_filter_pure_function():
+    """check_overlap_filter 纯函数：相邻帧最大 IoU 全部低于阈值时返回 True"""
+    from backend.safety_detection.detector_core import check_overlap_filter, _boxes_iou
+
+    # _boxes_iou 基础行为
+    assert _boxes_iou([0, 0, 10, 10], [0, 0, 10, 10]) == pytest.approx(1.0)
+    assert _boxes_iou([0, 0, 10, 10], [20, 20, 30, 30]) == 0.0
+
+    # 单帧不构成判断
+    assert check_overlap_filter([[[0, 0, 10, 10]]], 0.2) is False
+    # 相邻帧完全不重叠 → 误检
+    assert check_overlap_filter([[[0, 0, 10, 10]], [[50, 50, 60, 60]]], 0.2) is True
+    # 相邻帧有重叠 → 通过
+    assert check_overlap_filter([[[0, 0, 10, 10]], [[1, 1, 11, 11]]], 0.2) is False
+    # 多帧中任意一对相邻帧不重叠即拦截
+    frames = [[[0, 0, 10, 10]], [[1, 1, 11, 11]], [[80, 80, 90, 90]]]
+    assert check_overlap_filter(frames, 0.2) is True
+    # 多目标场景：只要存在任意一对框重叠即视为同一目标延续
+    multi = [[[0, 0, 10, 10], [50, 50, 60, 60]], [[0, 0, 10, 10]]]
+    assert check_overlap_filter(multi, 0.2) is False
