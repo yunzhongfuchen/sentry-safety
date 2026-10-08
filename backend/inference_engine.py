@@ -210,6 +210,28 @@ POST_PROCESSORS = {
 }
 
 
+def compute_conf_floor(detection_types, model_path: str) -> float:
+    """该模型被引用的最低 conf：模型级与所有条件侧 conf 的最小值（与旧内联逻辑一致）"""
+    floor = 1.0
+    for dt in detection_types:
+        td = registry.get(dt)
+        if td is None:
+            continue
+        path_by_key = {m.get("model_key"): m.get("model_path")
+                       for m in td.get("models", [])}
+        for m in td.get("models", []):
+            if m.get("model_path") == model_path:
+                floor = min(floor, m.get("model_confidence", 0.5))
+        for g in (td.get("rule") or {}).get("groups", []):
+            for c in g.get("conditions", []):
+                for sn in ("left", "right"):
+                    s = c.get(sn)
+                    if s and s.get("conf") is not None \
+                            and path_by_key.get(s.get("model_key")) == model_path:
+                        floor = min(floor, s["conf"])
+    return floor
+
+
 class SafetyDetector:
     """
     安全检测器：支持多类型检测，懒加载模型
@@ -426,37 +448,25 @@ class SafetyDetector:
         共享模型文件的算法只推理一次；camera_id+frame_seq 提供时按帧缓存 raw 结果。
         roi_map: {dtype: (roi, roi_invert)}，relation 算法在判定前按 ROI 过滤目标框。
         """
-        results: Dict[str, dict] = {}
         cache = getattr(self, "_raw_cache", None)
         if camera_id is not None and frame_seq is not None \
                 and cache is not None and cache["key"] == (camera_id, frame_seq):
             raw_by_path: Dict[str, list] = dict(cache["value"])  # 帧未变 -> 复用上轮 raw
+            new_infer = False
         else:
-            raw_by_path = {}
-        new_infer = False
+            raw_by_path = self.infer_raw(frame, detection_types, core_id)
+            new_infer = bool(raw_by_path)
 
-        def _conf_floor(model_path: str) -> float:
-            """该模型被引用的最低 conf：模型级与所有条件侧 conf 的最小值"""
-            floor = 1.0
-            for dt in detection_types:
-                td = registry.get(dt)
-                if td is None:
-                    continue
-                path_by_key = {m.get("model_key"): m.get("model_path")
-                               for m in td.get("models", [])}
-                for m in td.get("models", []):
-                    if m.get("model_path") == model_path:
-                        floor = min(floor, m.get("model_confidence", 0.5))
-                for g in (td.get("rule") or {}).get("groups", []):
-                    for c in g.get("conditions", []):
-                        for sn in ("left", "right"):
-                            s = c.get(sn)
-                            if s and s.get("conf") is not None \
-                                    and path_by_key.get(s.get("model_key")) == model_path:
-                                floor = min(floor, s["conf"])
-            return floor
+        # 本轮有新推理且提供了帧标识 -> 更新帧缓存
+        if new_infer and camera_id is not None and frame_seq is not None:
+            self._raw_cache = {"key": (camera_id, frame_seq), "value": dict(raw_by_path)}
 
-        # 第一遍：收集所有到期算法引用的模型，逐模型推理（同帧去重）
+        return self.judge(detection_types, raw_by_path, frame, roi_map)
+
+    def infer_raw(self, frame: np.ndarray, detection_types: List[str],
+                  core_id: int = 0) -> Dict[str, list]:
+        """第一遍：逐模型推理（同帧去重），返回 {model_path: raw}"""
+        raw_by_path: Dict[str, list] = {}
         for dtype in detection_types:
             type_def = registry.get(dtype)
             if type_def is None:
@@ -468,14 +478,13 @@ class SafetyDetector:
                 if not mpath or mpath in raw_by_path:
                     continue
                 raw_by_path[mpath] = self._run_model(
-                    mpath, frame, _conf_floor(mpath), is_pose, core_id)
-                new_infer = True
+                    mpath, frame, compute_conf_floor(detection_types, mpath), is_pose, core_id)
+        return raw_by_path
 
-        # 本轮有新推理且提供了帧标识 -> 更新帧缓存
-        if new_infer and camera_id is not None and frame_seq is not None:
-            self._raw_cache = {"key": (camera_id, frame_seq), "value": dict(raw_by_path)}
-
-        # 第二遍：逐算法判定
+    def judge(self, detection_types: List[str], raw_by_path: Dict[str, list],
+              frame: np.ndarray, roi_map: dict = None) -> Dict[str, dict]:
+        """第二遍：逐算法判定"""
+        results: Dict[str, dict] = {}
         from backend.safety_detection.relation_rules import evaluate_rule
         for dtype in detection_types:
             type_def = registry.get(dtype)
@@ -500,7 +509,6 @@ class SafetyDetector:
             if roi_map and dtype in roi_map:
                 r["roi_applied"] = True
             results[dtype] = r
-
         return results
 
     def _detect_persons(self, frame: np.ndarray, core_id: int = 0) -> List[dict]:
