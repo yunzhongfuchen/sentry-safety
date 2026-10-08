@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Optional, Tuple
@@ -93,6 +94,11 @@ class WorkerService:
         self._started_at = time.time()
         self.stats = {"detect": 0, "detect_error": 0, "no_frame": 0, "stale": 0,
                       "post_ok": 0, "post_fail": 0, "rejected_token": 0}
+        # 推理时延（毫秒）：滑动窗口 p50/p95/max + 进程累计均值
+        self._lat = deque(maxlen=512)
+        self._last_infer_ms: Optional[float] = None
+        self._infer_n = 0
+        self._infer_ms_total = 0.0
 
     # ------------------------------------------------------------ 生命周期
     def load_tasks(self) -> Dict[str, dict]:
@@ -149,6 +155,23 @@ class WorkerService:
             self.stats["rejected_token"] += 1
         return ok
 
+    def _latency_summary(self) -> dict:
+        with self._lock:
+            vals = sorted(self._lat)
+            n_all, total, last = self._infer_n, self._infer_ms_total, self._last_infer_ms
+        if not vals:
+            return {"count": n_all, "window": 0, "last": None,
+                    "avg": None, "p50": None, "p95": None, "max": None}
+        m = len(vals)
+
+        def _p(q: float) -> float:
+            return round(vals[min(m - 1, int(m * q))], 1)
+
+        return {"count": n_all, "window": m,
+                "last": round(last, 1) if last is not None else None,
+                "avg": round(total / n_all, 1) if n_all else None,
+                "p50": _p(0.5), "p95": _p(0.95), "max": round(vals[-1], 1)}
+
     def handle_health(self) -> Tuple[int, dict]:
         with self._lock:
             cams = list(self._captures.items())
@@ -157,10 +180,13 @@ class WorkerService:
             "uptime_s": round(time.time() - self._started_at, 1),
             "cameras": [{"camera_id": cid,
                          "connected": bool(getattr(cap, "is_connected", lambda: False)()),
-                         "frame_seq": int(getattr(cap, "latest", lambda: (None, 0))()[1])}
+                         "frame_seq": int(getattr(cap, "latest", lambda: (None, 0))()[1]),
+                         "frame_age_s": (lambda a: None if a is None else round(a, 2))(
+                             getattr(cap, "last_frame_age_s", lambda: None)())}
                         for cid, cap in cams],
             "loaded_models": list(getattr(getattr(self.detector, "models", None), "loaded", lambda: [])()),
             "stats": dict(self.stats),
+            "latency_ms": self._latency_summary(),
             "tasks": sorted(self.store.all()),
         }
 
@@ -217,6 +243,18 @@ class WorkerService:
             self.stats["detect_error"] += 1
             logger.error("检测失败 cam=%s request_id=%s: %s", camera_id, rid, e)
             return
+        ms = payload.get("infer_ms")
+        if ms is not None:
+            try:
+                ms = float(ms)
+            except (TypeError, ValueError):
+                ms = None
+            if ms is not None:
+                with self._lock:
+                    self._lat.append(ms)
+                    self._last_infer_ms = ms
+                    self._infer_n += 1
+                    self._infer_ms_total += ms
         if self.poster.post(payload):
             self.stats["post_ok"] += 1
         else:

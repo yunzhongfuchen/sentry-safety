@@ -272,3 +272,21 @@ def test_result_poster_payload_headers_and_retry(monkeypatch):
                         lambda req, timeout=None: (_ for _ in ()).throw(OSError("nope")))
     assert ag.ResultPoster("http://host", "t", retries=0).post({"request_id": "x"}) is False
     assert ag.ResultPoster("", "t").post({"request_id": "x"}) is False
+
+
+def test_health_reports_latency_metrics(tmp_path):
+    """health 暴露推理时延（滑动窗口 p50/p95/max + 累计均值）与相机帧龄。"""
+    det, poster = FakeDetector(), FakePoster()
+    svc = _service(tmp_path, detector=det, poster=poster)
+    svc.handle_task(_spec())
+    svc.handle_detect({"camera_id": "cam1", "types": ["fire"],
+                       "request_id": "r1", "ts": time.time()})
+    assert _wait(lambda: svc.stats["post_ok"] == 1)
+    code, body = svc.handle_health()
+    assert code == 200
+    lat = body["latency_ms"]
+    assert lat["count"] == 1 and lat["window"] == 1
+    assert lat["last"] == 1.0 and lat["p50"] == 1.0 and lat["p95"] == 1.0 and lat["max"] == 1.0
+    assert lat["avg"] == 1.0
+    assert "frame_age_s" in body["cameras"][0]
+    svc.stop()

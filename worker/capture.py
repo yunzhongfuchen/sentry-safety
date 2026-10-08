@@ -28,6 +28,7 @@ class CameraCapture:
         self._open_timeout_ms = int(open_timeout_ms)
         self._lock = threading.Lock()
         self._latest = None
+        self._latest_ts = 0.0
         self._seq = 0
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -56,6 +57,13 @@ class CameraCapture:
     def is_connected(self) -> bool:
         with self._lock:
             return self._connected
+
+    def last_frame_age_s(self) -> Optional[float]:
+        """最近一帧的年龄（秒）；还没有任何帧时返回 None。"""
+        with self._lock:
+            if self._latest is None:
+                return None
+            return time.time() - self._latest_ts
 
     # -- 内部 -----------------------------------------------------------
     def _open(self):
@@ -89,6 +97,7 @@ class CameraCapture:
                         raise RuntimeError("读帧失败/流中断")
                     with self._lock:
                         self._latest = frame
+                        self._latest_ts = time.time()
                         self._seq += 1
             except Exception as e:
                 if self._running:

@@ -82,3 +82,16 @@ def test_reconnects_after_stream_failure():
     finally:
         cap.stop()
     assert cap.is_connected() is False
+
+
+def test_last_frame_age_s_none_then_value():
+    from worker.capture import CameraCapture
+    cap = CameraCapture("c1", "fake.mp4", cv2_module=FakeCV2({}))
+    assert cap.last_frame_age_s() is None
+    cap.start()
+    try:
+        assert _wait(lambda: cap.latest()[1] >= 1)
+        age = cap.last_frame_age_s()
+        assert age is not None and 0.0 <= age < 5.0
+    finally:
+        cap.stop()
