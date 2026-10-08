@@ -30,8 +30,11 @@
 - `.rknn` 上传被拒：新增回归 `test_upload_rknn_model_rejected`（断言 400 + 未落盘）
 - `import backend.main_multi` OK；`detect_best_device()` 返回 `cpu`/`gpu`
 
-## 待定（需用户确认）
-- **worker `postprocess.iou` 的 y2 写法**：修正会改变 NMS 结果。精度门两侧（onnxruntime 参考 / 节点 bmodel）
-  都用同一 `decode_yolo`，**无法**捕获该差异。建议先做一次「主机 ultralytics 原生 NMS vs worker decode」
-  的 ground-truth 对比再决定。当前保持原样，仅去除已失效的「与主机 parity」注释理由。
-- SE8 主机需重新部署 `backend/` + `frontend/`（+ `start.sh`）后再在真机验证。
+## 已消解（2026-10-08 收口）
+- **worker `postprocess.iou` 的 y2 写法**：已修正为 `y2 = min(box_a[3], box_b[3])`
+  （原 `min(box_b[3], box_b[3])`），并把 `decode_yolo` / `nms_boxes` 向量化；见 commit
+  `d83d68b`。修正后重跑 Plan 3 精度门 **PASSED**（recall 1.0 / precision 1.0 /
+  mean_score_dev 0.0031 / max_score_dev 0.0263），记录见
+  `notes/2026-10-08-perf-tuning.md` §五。回归用例见 `tests/worker/test_worker_preprocess_postprocess.py`。
+- SE8 主机已按清理后的版本重新部署（`scripts/deploy_host.py`），并完成真机联调与端到端验证，
+  见 `notes/2026-10-08-host-deploy.md`、`notes/2026-10-08-e2e-validation.md`。
