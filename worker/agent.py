@@ -88,7 +88,10 @@ class WorkerService:
         self.port = int(self.cfg.get("port", 8700))
         self.max_request_age_s = float(self.cfg.get("max_request_age_s", 5.0))
         self.jpeg_quality = int(self.cfg.get("jpeg_quality", 85))
-        self.store = store if store is not None else TaskStore(self.cfg.get("task_dir", "/etc/sentry-worker/tasks"))
+        # 默认与 README / scripts/deploy_worker.py 的落点一致（REMOTE_TASKS）
+        self.store = store if store is not None else TaskStore(
+            self.cfg.get("task_dir", "/var/lib/sentry-worker/tasks")
+        )
         self.detector = detector if detector is not None else WorkerDetector(
             jpeg_quality=self.jpeg_quality,
             model_dir=str(self.cfg.get("model_dir", "/opt/sentry-worker/models")))

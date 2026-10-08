@@ -29,11 +29,17 @@ python3 scripts/deploy_worker.py --bundle /tmp/sentry-worker.tar.gz --config /tm
 ```json
 {
   "bind": "0.0.0.0", "port": 8700, "token": "se8-dev-token-0908",
-  "host_url": "http://172.16.140.200:8000",
+  "host_url": "http://172.16.140.200:8111",
   "task_dir": "/var/lib/sentry-worker/tasks",
-  "model_dir": "/opt/sentry-worker/models"
+  "model_dir": "/opt/sentry-worker/models",
+  "max_concurrency": 4, "max_inflight": 8,
+  "max_request_age_s": 5.0, "jpeg_quality": 85, "log_level": "INFO"
 }
 ```
+
+> `host_url` 必须是**节点可达**的主机地址（节点在 `172.16.140.0/24`，故用主机第二网口
+> `172.16.140.200`），端口与主机 API 端口一致（默认 `8111`）。写错端口时 worker 仍能推理，
+> 但 `/api/worker/result` 回传会失败，主机侧表现为该相机一直不出结果。
 
 ## 实测结果（2026-10-08）
 - 3 节点 `systemctl is-active sentry-worker` = active，`curl 127.0.0.1:8700/health` = ok。

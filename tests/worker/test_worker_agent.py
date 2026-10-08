@@ -103,6 +103,13 @@ def _wait(pred, timeout=5.0):
     return False
 
 
+def test_default_task_dir_matches_documented_deploy_path():
+    """未显式配置 task_dir 时，默认落点必须与 README / deploy_worker.py 一致。"""
+    svc = ag.WorkerService({"token": "tok"}, detector=FakeDetector(), poster=FakePoster(),
+                           capture_factory=lambda c, s: FakeCapture(c, s))
+    assert svc.store.dir == "/var/lib/sentry-worker/tasks"
+
+
 def test_token_check():
     svc = ag.WorkerService({"token": "tok"}, detector=FakeDetector(), poster=FakePoster(),
                            capture_factory=lambda c, s: FakeCapture(c, s))
