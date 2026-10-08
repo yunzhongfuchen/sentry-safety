@@ -631,14 +631,17 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'backend.remote.assign
 def assign_cameras(camera_ids, node_ids):
     if not node_ids:
         return {}
-    result = {nid: [] for nid in node_ids}
-    n = len(node_ids)
-    for i, cid in enumerate(camera_ids):
-        result[node_ids[i % n]].append(cid)
+    q, r = divmod(len(camera_ids), len(node_ids))
+    result = {}
+    start = 0
+    for i, nid in enumerate(node_ids):
+        size = q + (1 if i < r else 0)
+        result[nid] = list(camera_ids[start:start + size])
+        start += size
     return result
 ```
 
-> 注：round-robin 使各节点差值 ≤1，且保持输入相对顺序。
+> 注：按连续分块平均分配（各节点相机数差 ≤1），并保持输入顺序——与 Task 5 的断言 `[c0..c6]` 一致。
 
 - [ ] **Step 4: Run test to verify it passes**
 
