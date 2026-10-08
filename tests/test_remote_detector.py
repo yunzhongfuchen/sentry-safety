@@ -1,5 +1,7 @@
 # tests/test_remote_detector.py
 import base64
+import time
+
 import cv2
 import numpy as np
 import pytest
@@ -80,6 +82,18 @@ def _jpeg_b64():
     return base64.b64encode(buf.tobytes()).decode("utf-8")
 
 
+def _install_reset_spy(monkeypatch, md):
+    calls = []
+    real = md._reset_detection_progress
+
+    def spy(camera_id, dtype, schedule):
+        calls.append((camera_id, dtype))
+        return real(camera_id, dtype, schedule)
+
+    monkeypatch.setattr(md, "_reset_detection_progress", spy)
+    return calls
+
+
 @pytest.fixture
 def wired(monkeypatch):
     monkeypatch.setattr(detector_core, "registry", _Reg())
@@ -112,5 +126,28 @@ def test_on_worker_result_triggers_alarm(wired):
 def test_on_error_clears_inflight(wired):
     md, det, cam, triggers, rid = wired
     det.on_error(rid)
+    assert not det.is_busy("cam1", "fire")
+    assert triggers == []
+
+
+def test_inflight_timeout_recovers(wired, monkeypatch):
+    md, _det0, cam, triggers, _old = wired
+    det = RemoteDetector(md, _StubManager(), _StubDetector(), request_timeout_ms=100)
+    calls = _install_reset_spy(monkeypatch, md)
+    rid = det.register_pending("cam1", ["fire"])
+    assert det.is_busy("cam1", "fire")
+    time.sleep(0.15)
+    assert det.is_busy("cam1", "fire") is False
+    assert ("cam1", "fire") in calls
+    rid2 = det.register_pending("cam1", ["fire"])
+    assert rid2 is not None
+    assert rid2 != rid
+
+
+def test_on_error_resets_progress(wired, monkeypatch):
+    md, det, cam, triggers, rid = wired
+    calls = _install_reset_spy(monkeypatch, md)
+    det.on_error(rid)
+    assert calls == [("cam1", "fire")]
     assert not det.is_busy("cam1", "fire")
     assert triggers == []
