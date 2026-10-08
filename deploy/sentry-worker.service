@@ -1,0 +1,22 @@
+[Unit]
+Description=Sentry Safety BM1684X inference worker
+Documentation=file:///opt/sentry-worker/worker/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/sentry-worker
+Environment=PYTHONPATH=/opt/sentry-worker:/opt/sophon/sophon-opencv_0.12.0/opencv-python
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/sentry-worker/worker/agent.py --config /etc/sentry-worker/worker.json
+Restart=always
+RestartSec=3
+User=root
+StandardOutput=journal
+StandardError=journal
+# 节点资源受限：限制日志膨胀
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
