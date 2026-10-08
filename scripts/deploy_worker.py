@@ -53,6 +53,9 @@ def run_on(node: int, cmd: str, timeout: int = 180, check: bool = True):
 
 def push(node: int, local: str, remote: str, check: bool = True):
     rc, out = bmsec("pf", node, local, remote)
+    if check and "rsync error" in out:
+        # 例如目标目录 root 所有（/opt/sentry-worker/models），rsync 会说 xfr# 完成但 mkstemp 失败
+        raise RuntimeError(f"node{node} 推送失败(rsync error): {local} -> {remote}\n{out}")
     if check and "Return Sucess" not in out and "xfr#" not in out and rc != 0:
         raise RuntimeError(f"node{node} 推送失败: {local} -> {remote}\n{out}")
     return out
@@ -89,8 +92,10 @@ def deploy_node(node: int, args) -> bool:
 
     for model in (args.model or []):
         name = model.split("/")[-1].split("\\")[-1]
-        push(node, model, f"{REMOTE_MODELS}/{name}")
-        run_on(node, f"sudo chmod 644 {REMOTE_MODELS}/{name} && ls -la {REMOTE_MODELS}/{name}")
+        # 模型目录是 root 所有（deploy 用 sudo 建），linaro 无法直接 rsync 写入 → 先落 /tmp 再 sudo mv
+        push(node, model, f"/tmp/{name}")
+        run_on(node, f"sudo mv -f /tmp/{name} {REMOTE_MODELS}/{name} "
+                     f"&& sudo chmod 644 {REMOTE_MODELS}/{name} && ls -la {REMOTE_MODELS}/{name}")
 
     if not args.no_unit:
         unit_local = os.path.join(args.stage, "deploy", "sentry-worker.service")
