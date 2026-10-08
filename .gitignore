@@ -58,6 +58,10 @@ uploads/
 /snapshot-*.yml
 /*.pdf
 
+# Worker bundle / stray temp artifacts from deploy tooling
+/*.tar.gz
+/worker.json.tmp
+
 # Runtime PID files
 *.pid
 
