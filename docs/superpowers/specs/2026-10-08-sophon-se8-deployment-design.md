@@ -7,9 +7,14 @@
 硬件与现状（现场勘查，详见 `docs/服务器-SE8-S1-host-记录.md`）：
 
 - 主机：Hygon x86_64、16 核、62G、Ubuntu 22.04.5、Docker 28.1.1，SN `HMXTW40BFJIAH0001`（与旧记录 `192.168.4.116` 为同一台，现 IP `192.168.0.111`）。
-- 3 个算力节点：`172.16.140.11/12/13`，BM1684X，Ubuntu 20.04 aarch64，SDK `v23.09 LTS-SP4`，已装 `libsophon-0.5.1` / `sophon-ffmpeg` / `sophon-opencv`，未装 `sophon-sail`（待补）。
+- 3 个算力节点：`172.16.140.11/12/13`，BM1684X，Ubuntu 20.04 aarch64，SDK `v23.09 LTS-SP4`，已装 `libsophon-0.5.1` / `sophon-ffmpeg` / `sophon-opencv`；**未装、也不需要 `sophon-sail`**（节点侧改用 ctypes 直连 `libbmrt`，见 §13.1 决策 3）。
 - 网络：apt、清华 PyPI、`developer.sophgo.com`、`docker.m.daocloud.io` 可达；GitHub / Docker Hub 不可达。
 - tpu-mlir 转换环境已在主机 venv `/home/se8/opt/tpuc` 装好并跑通 cmodel 自检。
+
+> **实施变更（落地后回填 2026-10-08）**：本文档 §4/§6 原按「节点安装 `sophon-sail`、用 `sail`
+> 会话池推理」设计；实际落地改为 **ctypes 直连 `libbmrt`（零第三方依赖）**，理由与真机实测见
+> `docs/superpowers/notes/2026-10-08-bmrt-spike.md` 与 `plans/2026-10-08-sophon-se8-worker-nodes.md` D1。
+> 其余设计契约（配置驱动、`/detect`、结果回传、帧语义、`systemd` 常驻、精度门）**不变**。
 
 ### 1.1 术语（避免歧义）
 
@@ -164,13 +169,14 @@ SE8 x86 主机 (192.168.0.111)
   - `POST /shutdown`（可选）：优雅停止某相机。
   - `GET /health`：返回节点与已加载模型状态。
 - `worker/decoder.py`：基于 `sophon-ffmpeg` / OpenCV 的 RTSP 解码器，持续拉流只保最新帧（环形缓冲 size=1），带断流重连。
-- `worker/infer.py`：`sophon.sail` 会话池 + 预处理（letterbox 640×640、BGR→RGB、归一化）+ YOLO 后处理(NMS) + pose 解码。
-  - 预处理/后处理必须与主机 `SafetyDetector._preprocess` / `.pt` 推理结果对齐（见 §5.5 精度门）。
+- `worker/bmrt_runner.py`：**ctypes 直连 `libbmrt`** 的推理会话（每个 bmodel 一个 device handle：`bm_dev_request` → `bmrt_tensor` → `bm_memcpy_s2d` → `bmrt_launch_tensor_ex` → `bm_thread_sync` → `bm_memcpy_d2s`）；不使用 `sophon-sail`。
+- `worker/detect.py` / `preprocess.py` / `postprocess.py`：组装单次检测（预处理 → bmrt 推理 → numpy 向量化解码 + NMS），同帧同 bmodel 只推理一次。pose 解码属阶段二，尚未实现。
+  - 预处理/后处理必须与主机 `SafetyDetector` 的 `.pt` 推理结果对齐（见 §5.5 精度门）。
 - `worker/bmodel_store.py`：按 `model_key` 管理本地 bmodel 目录（默认 `<worker_root>/bmodel`），校验缺失并上报。
 - `worker/config.py`：worker 侧运行参数（监听端口、token、bmodel 目录、解码缓冲）。
-- `worker/requirements.txt`：节点侧依赖（sophon-sail、numpy、opencv、requests 等）。
+- `worker/requirements.txt` / 运行环境：仅需 `numpy` + `sophon-opencv`（`PYTHONPATH=/opt/sophon/sophon-opencv_0.12.0/opencv-python`）+ 标准库；**不需要 `sophon-sail`**。
 
-worker 依赖环境：节点需补装 `sophon-sail`（`libsophon`/`sophon-ffmpeg`/`sophon-opencv` 已具备）。节点**无外网**（已实测），采用**离线安装**：主机取包 → `bmsec pf` 上传 → 节点本地安装。详见 §13.1 决策 3。
+worker 依赖环境：节点**无外网**（已实测），因此**不安装任何第三方推理库**——直接用系统自带 `libsophon-0.5.1` 的 `libbmrt.so` / `libbmlib.so`（ctypes 调用）。详见 §13.1 决策 3。
 
 ---
 
@@ -302,7 +308,7 @@ worker 的一切检测行为来自主机下发的 `TaskSpec`，worker 代码不�
 
 ## 9. 部署与启动
 
-- worker：`worker/` 推到节点；`sophon-sail` 补齐后用 **`systemd` 常驻**（开机自启、崩溃自动重启、journald 日志），监听固定端口（默认 8700），token 与主机一致。`nohup` 仅临时调试用。
+- worker：`worker/` 推到节点；用 **`systemd` 常驻**（`/etc/systemd/system/sentry-worker.service`：开机自启、崩溃自动重启、journald 日志，`User=root`、`LimitNOFILE=65535`），监听固定端口（默认 8700），token 与主机一致。`nohup` 仅临时调试用。部署脚本 `scripts/deploy_worker.py`（打包 `scripts/pack_worker_bundle.py`）。
 - 主机：主服务正常启动；`config/workers.json` 启用 remote 模式。未配置/未启用时行为与现状一致（纯本地 / Windows）。
 - 灰度：可先只把 1 台节点 + 1 路相机（fire/smoke）接入，验证后再全量。
 
@@ -371,7 +377,13 @@ worker 的一切检测行为来自主机下发的 `TaskSpec`，worker 代码不�
 
 开机自启、崩溃自动重启、journald 统一日志、可加资源/权限约束，符合无人值守现场。`nohup` 仅用于临时调试。每个节点一个 unit（如 `sentry-worker.service`），`ExecStart` 指向 `worker/agent.py`，`Restart=always`。
 
-**3. `sophon-sail` 采用离线安装（节点无外网）。**
+**3. ~~`sophon-sail` 采用离线安装~~ → 实际改为「不装 `sophon-sail`，ctypes 直连 `libbmrt`」。**
+
+> **已实施（2026-10-08）**：真机 spike 证明 `libbmrt.so.1.0` + `libbmlib.so` 用 ctypes 即可完成
+> bmodel 加载与推理（结构体布局用 `ctypes.sizeof` 自检，`bmrt_launch_tensor_ex` 后必须
+> `bm_thread_sync`）。因此**放弃安装 `sophon-sail`**，节点侧零第三方依赖，离线问题自然消失。
+> 证据：`docs/superpowers/notes/2026-10-08-bmrt-spike.md`；实现：`worker/bmrt_runner.py`。
+> 下文的离线安装路线**仅作历史记录/备选**（若将来确需 sail 的能力，如 bmcv 图像加速）。
 
 节点侧实测证据：
 
@@ -406,6 +418,6 @@ worker 的一切检测行为来自主机下发的 `TaskSpec`，worker 代码不�
 
 ### 13.2 剩余风险
 
-- 约 90 路解码并发在 3 个 BM1684X 上的实际上限，需在真机压测确认。
-- aarch64/py38 的 `sophon-sail` 预编译 wheel 是否存在需先查官方下载中心；无则走节点板端源码编译（工具链已具备，patchelf 需离线补）。
+- ~~约 90 路解码并发在 3 个 BM1684X 上的实际上限~~ → **已真机压测**：单节点 ~37 次/s（p50 ~32 ms、推理 10 ms、向量化后处理 0.1 ms），3 节点 ≈110/s；90 路需求 18–54/s，占用 16–49%。6 路相机 / 3 节点真实联调 290 s 零错误。见 `notes/2026-10-08-perf-tuning.md`、`notes/2026-10-08-multinode-scale.md`。**仍待现场以真实 RTSP 相机与真实路数复核**。
+- ~~`sophon-sail` 预编译 wheel 是否存在~~ → **已消解**：不装 sail，改 ctypes 直连 `libbmrt`（§13.1 决策 3）。
 - 需确保 worker 回传帧的 JPEG 质量参数（`frame_quality`）与本地一致，以免静态过滤裁剪误判。
