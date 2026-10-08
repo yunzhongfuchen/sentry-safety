@@ -69,6 +69,96 @@ def test_iou_identical_and_disjoint():
     assert pp.iou([0, 0, 0, 0], [0, 0, 0, 0]) == 0.0
 
 
+def test_iou_uses_both_boxes_bottom_edge():
+    """y2 修正回归：取两框下沿的较小者，而非只看 box_b（旧写法会高估 IoU）。"""
+    # a 完整包含 b 的下沿 -> 交集高度应为 b 的高度
+    assert pp.iou([0, 0, 10, 10], [0, 5, 10, 20]) == pytest.approx(5 * 10 / (100 + 150 - 50))
+    # b 的下沿远低于 a -> 旧写法 min(b[3], b[3]) 会算成 10*? 高估；正确值应被 a 的下沿截断
+    inter_h = 10 - 5  # max(a_y1=5, b_y1=5)=5, min(a_y2=10, b_y2=999)=10
+    assert pp.iou([5, 5, 15, 10], [5, 5, 15, 999]) == pytest.approx(
+        inter_h * 10 / (10 * 5 + 10 * 994 - inter_h * 10)
+    )
+    # 旧 buggy 写法在下面这组上会得到非零（错误）IoU，修正后应为 0（纵向不相交）
+    assert pp.iou([0, 0, 10, 10], [0, 50, 10, 60]) == 0.0
+
+
+def _ref_decode(outputs, orig_shape, conf_floor=0.5, input_size=640, nms_threshold=0.45):
+    """旧实现的忠实转写（含修正后的 iou），作为向量化版本的等价性参考。"""
+    outputs = list(outputs)
+    if not outputs or outputs[0] is None:
+        return []
+    preds = np.asarray(outputs[0])
+    if preds.ndim == 3:
+        preds = preds[0]
+    elif preds.ndim != 2:
+        return []
+    preds = np.transpose(preds, (1, 0))
+    boxes = []
+    for pred in preds:
+        conf = float(pred[4:].max())
+        if conf < conf_floor:
+            continue
+        class_id = int(pred[4:].argmax())
+        cx, cy, w, h = pred[:4]
+        x1 = int((cx - w / 2) / input_size * orig_shape[1])
+        y1 = int((cy - h / 2) / input_size * orig_shape[0])
+        x2 = int((cx + w / 2) / input_size * orig_shape[1])
+        y2 = int((cy + h / 2) / input_size * orig_shape[0])
+        boxes.append({"xyxy": [x1, y1, x2, y2], "class_id": class_id, "confidence": conf})
+    if len(boxes) > 1:
+        boxes = _ref_nms(boxes, nms_threshold)
+    return boxes
+
+
+def _ref_nms(boxes, threshold=0.45):
+    boxes = sorted(boxes, key=lambda x: x["confidence"], reverse=True)
+    keep = []
+    while boxes:
+        best = boxes.pop(0)
+        keep.append(best)
+        boxes = [b for b in boxes if pp.iou(best["xyxy"], b["xyxy"]) < threshold]
+    return keep
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 5, 8, 13])
+@pytest.mark.parametrize("orig_shape", [(1080, 1920), (720, 1280)])
+@pytest.mark.parametrize("conf_floor", [0.05, 0.3, 0.6])
+def test_decode_yolo_vectorized_matches_reference(seed, orig_shape, conf_floor):
+    """向量化 decode_yolo 与逐行参考实现逐值等价（含 NMS 抑制顺序）。"""
+    outputs = _fake_yolo_output(seed=seed, nc=80, anchors=400)
+    got = pp.decode_yolo(outputs, orig_shape, conf_floor=conf_floor)
+    ref = _ref_decode(outputs, orig_shape, conf_floor=conf_floor)
+    assert len(got) == len(ref)
+    for g, r in zip(got, ref):
+        assert g["xyxy"] == r["xyxy"]
+        assert g["class_id"] == r["class_id"]
+        assert g["confidence"] == r["confidence"]
+
+
+def _sparse_yolo_output(nc=84, anchors=8400, n_boxes=60, seed=42):
+    """接近真实模型在 conf_floor=0.5 下的稀疏分布（绝大多数 anchor 低于阈值）。"""
+    rng = np.random.default_rng(seed)
+    pred = np.zeros((4 + nc, anchors), dtype=np.float32)
+    pred[:4] = rng.uniform(0, 640, size=(4, anchors))
+    pred[4:] = 0.02
+    idx = rng.choice(anchors, size=n_boxes, replace=False)
+    pred[4, idx] = 0.9
+    return [pred[None, ...]]
+
+
+def test_decode_yolo_handles_real_anchor_count_quickly():
+    """8400 anchor（yolo11s 实际输出规模）不应回退到 O(anchors) Python 循环。"""
+    import time
+
+    outputs = _sparse_yolo_output()
+    t0 = time.perf_counter()
+    boxes = pp.decode_yolo(outputs, (1080, 1920), conf_floor=0.5)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(boxes) >= 1
+    # 旧实现约 86 ms（逐 anchor Python 循环）；向量化后应 < 10 ms，给足余量防回归
+    assert elapsed_ms < 25.0, f"decode_yolo 过慢: {elapsed_ms:.1f} ms"
+
+
 def test_group_raw_by_model_normalizes():
     assert pp.group_raw_by_model({"k1": None, "k2": [{"xyxy": [1, 2, 3, 4]}]}) == \
         {"k1": [], "k2": [{"xyxy": [1, 2, 3, 4]}]}
