@@ -71,3 +71,6 @@ dist/
 # Local delivery / third-party SDK source
 交大交付/
 sophon-stream-master/
+
+# Exported model metadata (local artifact)
+*.onnx.meta.json
