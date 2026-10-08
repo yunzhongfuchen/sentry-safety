@@ -29,6 +29,8 @@ def main(argv=None):
     parser.add_argument("--pixel-scale", type=float, default=1.0,
                         help="像素→模型输入域（YOLO /255 模型取 0.00392156862745098）")
     parser.add_argument("--dump-raw", default=None, help="把原始输出存成 .npy（诊断用）")
+    parser.add_argument("--json-out", default=None,
+                        help="把每张图的框写成精度门候选文件（tools/precision_gate.py compare）")
     args = parser.parse_args(argv)
 
     if not available():
@@ -44,6 +46,7 @@ def main(argv=None):
     print(f"[probe] output shapes={runner.output_shapes} dtypes={runner.output_dtypes} "
           f"scales={runner.output_scales}")
 
+    collected = []
     for img_path in args.images:
         frame = cv2.imread(img_path)
         if frame is None:
@@ -77,9 +80,17 @@ def main(argv=None):
         cls = flat[4:, :].max(axis=1)
         boxes = decode_yolo(outs, frame.shape[:2], conf_floor=args.conf,
                             input_size=int(runner.input_shapes[0][-1]))
+        collected.append({"image": os.path.basename(img_path), "frame": list(frame.shape[:2]),
+                          "boxes": boxes})
         summary["max_score_per_class"] = [round(float(v), 4) for v in cls]
         summary["boxes"] = boxes
         print(json.dumps(summary, ensure_ascii=False))
+
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump({"source": args.bmodel, "conf_floor": args.conf, "pixel_scale": args.pixel_scale,
+                       "frames": collected}, fh, ensure_ascii=False, indent=1)
+        print(f"[probe] 候选框 → {args.json_out}（{len(collected)} 帧）")
 
 
 if __name__ == "__main__":
