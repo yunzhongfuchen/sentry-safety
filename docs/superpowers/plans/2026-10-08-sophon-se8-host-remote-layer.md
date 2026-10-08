@@ -947,7 +947,8 @@ git commit -m "feat(remote): result sink with token auth and request_id idempote
 
 **Interfaces:**
 - Consumes: Task 2 `judge`、Task 4 `rebuild_raw_by_path`/`pose_result_from_subjects`、Task 1/3、`MultiDetector._handle_standard_detection`
-- Produces: `RemoteDetector(multi_detector, remote_manager, safety_detector, max_workers=8)`
+- Produces: `RemoteDetector(multi_detector, remote_manager, safety_detector, max_workers=8, request_timeout_ms=3000)`
+  - **in-flight 有 TTL**：`_inflight[(camera_id, dtype)] = (request_id, deadline)`；`is_busy`/`register_pending` 会先剪除超时条目，并把它们按「本轮未命中」走 `_reset_detection_progress` + `schedule.last_run = now`（spec §6）。worker 失败/帧解码失败同样走该 reset 路径。
   - `is_remote(camera_id) -> bool`
   - `is_busy(camera_id, dtype) -> bool`
   - `register_pending(camera_id, dtypes) -> str | None`（全部 in-flight 时返回 `None`）
