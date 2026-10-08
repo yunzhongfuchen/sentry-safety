@@ -42,3 +42,31 @@ def test_build_spec_disabled_camera_returns_none(monkeypatch):
     monkeypatch.setattr(ts, "resolve_bmodel",
                         lambda key, chip="bm1684x": {"file": "m.bmodel", "quant": "int8", "input_size": [640, 640]})
     assert ts.build_task_spec(dict(CAM, enabled=False)) is None
+
+
+FIRE_TWO = {
+    "post_process": "yolo_relation",
+    "models": [
+        {"model_key": "k1", "model_path": "m.pt", "model_confidence": 0.5},
+        {"model_key": "k2", "model_path": "n.pt", "model_confidence": 0.4},
+    ],
+    "rule": {"groups": [{"conditions": [
+        {"left": {"model_key": "k1", "classes": [2]}, "op": "exists",
+         "right": {"model_key": "k2", "classes": [7]}}]}]},
+}
+
+
+def test_build_spec_partially_converted_type_dropped(monkeypatch):
+    """类型级原子性：任一模型未转换则整型不派发（避免只跑一半模型漏检）"""
+    monkeypatch.setattr(ie.registry, "get", lambda dt: FIRE_TWO if dt == "fire" else None)
+    monkeypatch.setattr(ts, "resolve_bmodel",
+                        lambda key, chip="bm1684x": {"file": "m.bmodel", "quant": "int8", "input_size": [640, 640]} if key == "k1" else None)
+    assert ts.build_task_spec(CAM) is None
+
+
+def test_build_spec_all_models_converted(monkeypatch):
+    monkeypatch.setattr(ie.registry, "get", lambda dt: FIRE_TWO if dt == "fire" else None)
+    monkeypatch.setattr(ts, "resolve_bmodel",
+                        lambda key, chip="bm1684x": {"file": f"{key}.bmodel", "quant": "int8", "input_size": [640, 640]})
+    spec = ts.build_task_spec(CAM)
+    assert [m["model_key"] for m in spec["types"]["fire"]["models"]] == ["k1", "k2"]

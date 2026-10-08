@@ -205,7 +205,7 @@ worker 的一切检测行为来自主机下发的 `TaskSpec`，worker 代码不�
 字段来源与派生规则：
 
 - `source` / `source_type` / `decode.*`：`cameras.json` + `global.json`（经 `apply_camera_globals`）。
-- `types`：仅包含该相机在 `cameras.json.algorithms` 中 `enabled=true` 的类型。仅当该相机**所有** `enabled` 类型都已转换 bmodel 时才整机下发 remote；任一类型缺 bmodel 则整机保留主机本地路径（相机级原子性，详见 §13.1 决策 4）。
+- `types`：仅包含该相机在 `cameras.json.algorithms` 中 `enabled=true` 的类型。仅当该相机**所有** `enabled` 类型的**全部**模型都已转换 bmodel 时才整机下发 remote；任一类型（或该类型的任一模型）缺 bmodel 则整机保留主机本地路径（相机级 + 类型级原子性，详见 §13.1 决策 4）。
 - `post_process`：`algorithms.json[dtype].post_process`。
 - `models[].model_key`：`algorithms.json[dtype].models[].model_key`。
 - `models[].bmodel`：由**新增的 `config/bmodels.json`** 解析（`model_key` → 芯片 → `{file, quant, input_size}`），缺省按命名约定 `weights/bmodel/<model_key>_bm1684x_<quant>.bmodel` 推导；缺条目表示该模型尚未转换，remote 不可用。详见 §13.1 决策 1。
@@ -392,7 +392,7 @@ worker 的一切检测行为来自主机下发的 `TaskSpec`，worker 代码不�
 - 阶段一：只做 relation 类型（fire/smoke）联调，pose 不碰。
 - 阶段二：在 worker 端移植 pose 解码（worker 侧完成关键点/睡姿判定，回传 `pose_subjects`），用精度门（§5.5）与原 `.pt` 结果比对。
 - 回退方案：若 BM1684X pose 不一致或不可行，**sleep 改由主机 CPU 跑**（ultralytics pose 在 x86 上跑；sleep 路数少、默认 `interval=30s`，负载可忽略），**复用现有本地路径、零新代码**。
-- **相机级原子性（remote 路由）**：某相机仅当**所有** `enabled` 检测类型都已转换 bmodel 时才整机走 remote；只要有一个 enabled 类型缺 bmodel（如阶段一的 `sleep`/pose），**整机保留主机本地路径**并记录告警。这样未转换类型既不会被静默丢弃，也不会与已转换类型（如 `fire`）打包进同一请求而拖垮它；阶段一 fire+sleep 混合相机因此整机走本地，直到阶段二 pose 转换完成，§13.1-4 的 sleep CPU 回退也正通过该机制在混合相机上自然生效。实现见 `backend/remote/remote_manager.py` `start()` 与 `backend/remote/task_spec.py` `build_task_spec()`。
+- **相机级 + 类型级原子性（remote 路由）**：某相机仅当**所有** `enabled` 检测类型的**全部**模型都已转换 bmodel 时才整机走 remote；只要有一个 enabled 类型缺 bmodel（如阶段一的 `sleep`/pose），或某类型的多个模型里有一个缺 bmodel（如 relation 类型的 left/right 两个模型），**整机保留主机本地路径**并记录告警——绝不下发只跑一半模型的类型，以免被判为无目标而漏检。这样未转换类型既不会被静默丢弃，也不会与已转换类型（如 `fire`）打包进同一请求而拖垮它；阶段一 fire+sleep 混合相机因此整机走本地，直到阶段二 pose 转换完成，§13.1-4 的 sleep CPU 回退也正通过该机制在混合相机上自然生效。实现见 `backend/remote/remote_manager.py` `start()` 与 `backend/remote/task_spec.py` `build_task_spec()`。
 
 ### 13.2 剩余风险
 

@@ -33,19 +33,24 @@ def build_task_spec(camera_cfg: dict, chip: str = "bm1684x") -> Optional[dict]:
         if td is None:
             continue
         models = []
+        convertible = True
         for m in td.get("models", []):
             key = m.get("model_key")
             bm = resolve_bmodel(key, chip)
             if not bm:
-                logger.warning(f"TaskSpec: model {key} for {dtype} not converted, skip")
-                continue
+                logger.warning(
+                    f"TaskSpec: model {key} for {dtype} not converted; type stays off remote"
+                )
+                convertible = False
+                break
             models.append({
                 "model_key": key,
                 "bmodel": bm["file"],
                 "conf_floor": compute_conf_floor([dtype], m.get("model_path")),
                 "classes": _classes_for_model(td, key),
             })
-        if not models:
+        # 类型级原子性：该类型任一模型未转换则不派发，避免只跑一半模型造成漏检
+        if not convertible or not models:
             continue
         types[dtype] = {
             "post_process": td.get("post_process", "yolo_box"),
