@@ -105,7 +105,7 @@ SE8 x86 主机 (192.168.0.111)
   ┌───────────────────────────────────┐
   │ worker/agent.py（常驻，systemd）   │
   │  ├─ 按 TaskSpec 维护解码器（保最新帧）│
-  │  ├─ BM1684X 推理（sophon.sail）     │
+  │  ├─ BM1684X 推理（ctypes libbmrt）  │
   │  ├─ YOLO 后处理(NMS) / pose 解码    │
   │  └─ 回传 raw boxes + 该帧 JPEG      │
   └───────────────────────────────────┘
