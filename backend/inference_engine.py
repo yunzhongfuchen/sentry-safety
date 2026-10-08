@@ -448,14 +448,13 @@ class SafetyDetector:
         共享模型文件的算法只推理一次；camera_id+frame_seq 提供时按帧缓存 raw 结果。
         roi_map: {dtype: (roi, roi_invert)}，relation 算法在判定前按 ROI 过滤目标框。
         """
-        cache = getattr(self, "_raw_cache", None)
-        if camera_id is not None and frame_seq is not None \
-                and cache is not None and cache["key"] == (camera_id, frame_seq):
-            raw_by_path: Dict[str, list] = dict(cache["value"])  # 帧未变 -> 复用上轮 raw
-            new_infer = False
-        else:
-            raw_by_path = self.infer_raw(frame, detection_types, core_id)
-            new_infer = bool(raw_by_path)
+        cached = None
+        if camera_id is not None and frame_seq is not None:
+            cache = getattr(self, "_raw_cache", None)
+            if cache is not None and cache["key"] == (camera_id, frame_seq):
+                cached = dict(cache["value"])  # 帧未变 -> 以上轮 raw 为种子
+        raw_by_path = self.infer_raw(frame, detection_types, core_id, seed=cached)
+        new_infer = bool(set(raw_by_path) - set(cached or {}))
 
         # 本轮有新推理且提供了帧标识 -> 更新帧缓存
         if new_infer and camera_id is not None and frame_seq is not None:
@@ -464,9 +463,9 @@ class SafetyDetector:
         return self.judge(detection_types, raw_by_path, frame, roi_map)
 
     def infer_raw(self, frame: np.ndarray, detection_types: List[str],
-                  core_id: int = 0) -> Dict[str, list]:
+                  core_id: int = 0, seed: Dict[str, list] = None) -> Dict[str, list]:
         """第一遍：逐模型推理（同帧去重），返回 {model_path: raw}"""
-        raw_by_path: Dict[str, list] = {}
+        raw_by_path: Dict[str, list] = dict(seed) if seed else {}
         for dtype in detection_types:
             type_def = registry.get(dtype)
             if type_def is None:

@@ -42,3 +42,25 @@ def test_detect_matches_compose(monkeypatch):
     frame = np.zeros((64, 64, 3), dtype=np.uint8)
     out = det.detect(frame, ["fire"], core_id=0)
     assert out["fire"]["detected"] is True
+
+
+def test_detect_cache_hit_with_new_type_still_infers(monkeypatch):
+    """同帧缓存命中但 detection_types 变化时，仍须补推理新引用的模型（与 base 语义一致）"""
+    import backend.inference_engine as ie
+    types = {
+        "A": {"post_process": "yolo_relation", "models": [{"model_key": "ka", "model_path": "a.pt", "model_confidence": 0.5}],
+              "rule": {"groups": [{"conditions": [{"left": {"model_key": "ka", "classes": [0]}, "op": "exists"}]}]}},
+        "B": {"post_process": "yolo_relation", "models": [{"model_key": "kb", "model_path": "b.pt", "model_confidence": 0.5}],
+              "rule": {"groups": [{"conditions": [{"left": {"model_key": "kb", "classes": [0]}, "op": "exists"}]}]}},
+    }
+    monkeypatch.setattr(ie.registry, "get", lambda dt: types.get(dt))
+    det = SafetyDetector(device="cpu")
+    calls = []
+    monkeypatch.setattr(det, "_run_model",
+                        lambda mpath, frame, conf, is_pose, core_id=0:
+                        (calls.append(mpath), [{"xyxy": [0, 0, 5, 5], "class_id": 0, "confidence": 0.9}])[1])
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+    det.detect(frame, ["A"], camera_id="c1", frame_seq=1)
+    out = det.detect(frame, ["B"], camera_id="c1", frame_seq=1)
+    assert calls == ["a.pt", "b.pt"]
+    assert out["B"]["detected"] is True
