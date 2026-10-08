@@ -23,3 +23,16 @@ def test_resolve_missing_returns_none(monkeypatch, tmp_path):
 def test_resolve_missing_file_returns_none(monkeypatch, tmp_path):
     monkeypatch.setattr(bmodel_registry, "BMODELS_FILE", tmp_path / "nope.json")
     assert bmodel_registry.resolve_bmodel("anything") is None
+
+
+def test_resolve_returns_copy_not_cache(monkeypatch, tmp_path):
+    f = tmp_path / "bmodels.json"
+    f.write_text(json.dumps({"k": {"bm1684x": {"file": "x.bmodel"}}}), encoding="utf-8")
+    monkeypatch.setattr(bmodel_registry, "BMODELS_FILE", f)
+    bmodel_registry.reload()
+    got = bmodel_registry.resolve_bmodel("k")
+    got["file"] = "corrupted.bmodel"
+    got["quant"] = "fp16"
+    again = bmodel_registry.resolve_bmodel("k")
+    assert again["file"] == "x.bmodel"
+    assert again["quant"] == "int8"

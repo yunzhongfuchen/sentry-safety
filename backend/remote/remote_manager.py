@@ -46,11 +46,32 @@ class RemoteManager:
         self._camera_to_node = {}
         for nid, cams in assigned.items():
             for cid in cams:
-                if cid not in specs:
+                cam = specs.get(cid)
+                if cam is None:
                     continue
-                spec = build_task_spec(specs[cid])
+                # I2：相机级关闭不激活（本地本就 inert，remote 分支会绕过该检查）
+                if not cam.get("enabled", True):
+                    logger.info(f"camera {cid} disabled, keeping local path")
+                    continue
+                enabled_types = {
+                    dt for dt, cfg in (cam.get("detection_types") or {}).items()
+                    if cfg.get("enabled", False)
+                }
+                if not enabled_types:
+                    logger.info(f"camera {cid} has no enabled detection types, keeping local path")
+                    continue
+                spec = build_task_spec(cam)
                 if spec is None:
                     logger.warning(f"camera {cid} has no convertible types, keeping local path")
+                    continue
+                # I3：相机级原子性——只要有一个 enabled 类型缺 bmodel，整机保留本地路径，
+                # 既避免未转换类型被静默丢弃，也让 §13.1-4 的 CPU 回退在混合相机上生效
+                missing = enabled_types - set(spec.get("types", {}).keys())
+                if missing:
+                    logger.warning(
+                        f"camera {cid} enabled types {sorted(missing)} lack a converted bmodel; "
+                        f"keeping the whole camera on the local path (per-camera atomicity)"
+                    )
                     continue
                 if not self._clients[nid].push_task(spec):
                     logger.warning(f"camera {cid} task push to {nid} failed, keeping local path")

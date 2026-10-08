@@ -21,6 +21,9 @@ def _classes_for_model(type_def: dict, model_key: str) -> list:
 
 
 def build_task_spec(camera_cfg: dict, chip: str = "bm1684x") -> Optional[dict]:
+    # 相机级关闭：不生成任何 TaskSpec，防止被任何调用方误下发
+    if not camera_cfg.get("enabled", True):
+        return None
     detection_types = camera_cfg.get("detection_types") or {}
     types = {}
     for dtype, cfg in detection_types.items():

@@ -14,14 +14,22 @@ from backend.remote.result import rebuild_raw_by_path, pose_result_from_subjects
 
 logger = logging.getLogger(__name__)
 
+# 租约在 HTTP 超时之上额外宽限的秒数：worker 在 HTTP 截止点附近才返回的结果仍
+# 会被接受（HTTP 客户端可能恰好在超时边界成功）；只有超过「HTTP 超时 + 宽限」
+# 才判为真正超时并复位采样进度。该宽限不改变 HTTP 超时本身。
+LEASE_GRACE_S = 1.0
+
 
 class RemoteDetector:
     def __init__(self, multi_detector, remote_manager, safety_detector,
-                 max_workers: int = 8, request_timeout_ms: float = 3000.0):
+                 max_workers: int = 8, request_timeout_ms: float = 3000.0,
+                 lease_grace_s: float = LEASE_GRACE_S):
         self.multi_detector = multi_detector
         self.remote_manager = remote_manager
         self.safety_detector = safety_detector
         self._timeout = max(0.1, request_timeout_ms / 1000.0)
+        # 租约严格大于 HTTP 超时，保证边界到达的结果仍能落库（spec §6）
+        self._lease = self._timeout + max(0.0, lease_grace_s)
         # (camera_id, dtype) -> (request_id, deadline)
         self._inflight = {}
         # request_id -> (camera_id, [dtypes])
@@ -56,7 +64,7 @@ class RemoteDetector:
             rid = None
             if free:
                 rid = str(uuid.uuid4())
-                deadline = now + self._timeout
+                deadline = now + self._lease
                 for d in free:
                     self._inflight[(camera_id, d)] = (rid, deadline)
                 self._pending[rid] = (camera_id, free)

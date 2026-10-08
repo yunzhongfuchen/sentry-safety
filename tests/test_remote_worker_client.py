@@ -37,6 +37,7 @@ def test_push_task_and_detect_and_health():
     assert all(call[3]["X-Worker-Token"] == "tok" for call in s.calls)
     assert s.calls[0][1].endswith("/task")
     assert s.calls[1][1].endswith("/detect")
+    assert isinstance(s.calls[1][2]["ts"], float)  # spec §5.2 的 ts 字段
 
 
 def test_detect_returns_none_on_error():

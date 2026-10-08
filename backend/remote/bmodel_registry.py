@@ -46,6 +46,8 @@ def resolve_bmodel(model_key: str, chip: str = "bm1684x") -> Optional[dict]:
     entry = (_load().get(model_key) or {}).get(chip)
     if not entry or not entry.get("file"):
         return None
-    entry.setdefault("quant", "int8")
-    entry.setdefault("input_size", [640, 640])
-    return entry
+    # 返回副本，避免调用方修改默认字段时污染 _load() 复用的缓存 dict
+    out = dict(entry)
+    out.setdefault("quant", "int8")
+    out.setdefault("input_size", [640, 640])
+    return out

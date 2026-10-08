@@ -132,16 +132,82 @@ def test_on_error_clears_inflight(wired):
 
 def test_inflight_timeout_recovers(wired, monkeypatch):
     md, _det0, cam, triggers, _old = wired
-    det = RemoteDetector(md, _StubManager(), _StubDetector(), request_timeout_ms=100)
+    det = RemoteDetector(md, _StubManager(), _StubDetector(), request_timeout_ms=100, lease_grace_s=0.05)
     calls = _install_reset_spy(monkeypatch, md)
     rid = det.register_pending("cam1", ["fire"])
     assert det.is_busy("cam1", "fire")
-    time.sleep(0.15)
+    time.sleep(0.2)  # lease = HTTP 0.1s + grace 0.05s
     assert det.is_busy("cam1", "fire") is False
     assert ("cam1", "fire") in calls
     rid2 = det.register_pending("cam1", ["fire"])
     assert rid2 is not None
     assert rid2 != rid
+
+
+def _result_payload(rid, b64):
+    return {"request_id": rid, "camera_id": "cam1", "frame_size": [32, 32],
+            "frame_jpeg_b64": b64, "roi_applied": True,
+            "types": {"fire": {"raw_by_model": {"k1": [
+                {"xyxy": [1, 2, 30, 40], "class_id": 2, "confidence": 0.9}]}}}}
+
+
+def test_result_inside_lease_grace_accepted(wired):
+    md, _d0, cam, triggers, _old = wired
+    # HTTP 超时 0.1s，租约 0.4s：0.15s 到达（已过 HTTP 截止）仍须接受
+    det = RemoteDetector(md, _StubManager(), _StubDetector(), request_timeout_ms=100, lease_grace_s=0.3)
+    rid = det.register_pending("cam1", ["fire"])
+    time.sleep(0.15)
+    det.on_worker_result(_result_payload(rid, _jpeg_b64()))
+    assert triggers == [("cam1", "fire")]
+    assert not det.is_busy("cam1", "fire")
+
+
+def test_result_after_lease_pruned_resets_progress(wired, monkeypatch):
+    md, _d0, cam, triggers, _old = wired
+    det = RemoteDetector(md, _StubManager(), _StubDetector(), request_timeout_ms=100, lease_grace_s=0.1)
+    calls = _install_reset_spy(monkeypatch, md)
+    rid = det.register_pending("cam1", ["fire"])
+    time.sleep(0.25)  # 超过租约 0.2s
+    assert det.is_busy("cam1", "fire") is False  # 触发裁剪
+    assert ("cam1", "fire") in calls
+    det.on_worker_result(_result_payload(rid, _jpeg_b64()))  # 迟到结果被丢弃
+    assert triggers == []
+
+
+def _img_b64(fill):
+    img = np.full((32, 32, 3), fill, dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    return base64.b64encode(buf.tobytes()).decode("utf-8")
+
+
+def _decode(b64):
+    return cv2.imdecode(np.frombuffer(base64.b64decode(b64), np.uint8), cv2.IMREAD_COLOR)
+
+
+def test_remote_multiframe_round_accumulates_worker_frames(monkeypatch):
+    monkeypatch.setattr(detector_core, "registry", _Reg())
+    cam = _StubCamMgr()
+    captured = []
+    md = MultiDetector(cam, safety_detector=None, vlm_queue=None, strategy=_StubStrategy(),
+                       trigger_callback=lambda c, d, f, r: captured.append((f, r)))
+    md.register_camera("cam1", {"fire": {"enabled": True, "verification_frame_count": 2}})
+    det = RemoteDetector(md, _StubManager(), _StubDetector())
+    b1, b2 = _img_b64(10), _img_b64(200)
+
+    r1 = det.register_pending("cam1", ["fire"])
+    det.on_worker_result(_result_payload(r1, b1))
+    assert captured == []
+    assert len(cam.get_detection_frames("cam1", "fire")) == 1
+
+    r2 = det.register_pending("cam1", ["fire"])
+    det.on_worker_result(_result_payload(r2, b2))
+    assert len(captured) == 1
+    frame, result = captured[0]
+    # 证据序列累积 worker 实际回传的两帧，触发帧为本轮最后一帧
+    assert len(result["detection_frames"]) == 2
+    assert np.array_equal(frame, _decode(b2))
+    assert not np.array_equal(frame, _decode(b1))
 
 
 def test_on_error_resets_progress(wired, monkeypatch):

@@ -35,3 +35,10 @@ def test_build_spec_unconverted_model_skipped(monkeypatch):
     monkeypatch.setattr(ie.registry, "get", lambda dt: FIRE if dt == "fire" else None)
     monkeypatch.setattr(ts, "resolve_bmodel", lambda key, chip="bm1684x": None)
     assert ts.build_task_spec(CAM) is None
+
+
+def test_build_spec_disabled_camera_returns_none(monkeypatch):
+    monkeypatch.setattr(ie.registry, "get", lambda dt: FIRE if dt == "fire" else None)
+    monkeypatch.setattr(ts, "resolve_bmodel",
+                        lambda key, chip="bm1684x": {"file": "m.bmodel", "quant": "int8", "input_size": [640, 640]})
+    assert ts.build_task_spec(dict(CAM, enabled=False)) is None

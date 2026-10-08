@@ -1,5 +1,6 @@
 """主机 -> worker 的 HTTP 客户端（纯 HTTP/JSON + 共享 token）"""
 import logging
+import time
 from typing import Optional
 
 import requests
@@ -30,7 +31,8 @@ class WorkerClient:
     def detect(self, camera_id: str, types: list, request_id: str) -> Optional[dict]:
         try:
             r = self._session.post(f"{self.base_url}/detect",
-                                   json={"camera_id": camera_id, "types": types, "request_id": request_id},
+                                   json={"camera_id": camera_id, "types": types,
+                                         "request_id": request_id, "ts": time.time()},
                                    timeout=self.timeout, headers=self._headers())
             r.raise_for_status()
             return r.json()
