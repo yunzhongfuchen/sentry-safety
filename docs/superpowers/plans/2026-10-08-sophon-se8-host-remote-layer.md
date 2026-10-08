@@ -162,7 +162,7 @@ git commit -m "feat(remote): add bmodel registry mapping model_key to on-node ar
 - Consumes: 无
 - Produces:
   - `compute_conf_floor(detection_types: list[str], model_path: str) -> float`（模块级函数，逻辑与旧内联 `_conf_floor` 完全一致）
-  - `SafetyDetector.infer_raw(frame, detection_types, core_id=0) -> dict[str, list]`（键为 `model_path`）
+  - `SafetyDetector.infer_raw(frame, detection_types, core_id=0, seed=None) -> dict[str, list]`（键为 `model_path`；`seed` 为同帧已有 raw 缓存，命中时复用之、只补推理缺失模型）
   - `SafetyDetector.judge(detection_types, raw_by_path, frame, roi_map=None) -> dict[str, dict]`
   - `SafetyDetector.detect(...)` 签名与返回不变，内部改为 `infer_raw` + `judge`
 
@@ -203,6 +203,28 @@ def test_infer_and_judge_compose(monkeypatch):
     res = det.judge(["fire"], raw, frame, None)
     assert res["fire"]["detected"] is True
     assert res["fire"]["boxes"]
+
+
+def test_detect_cache_hit_with_new_type_still_infers(monkeypatch):
+    """同帧缓存命中但 detection_types 变化时，仍须补推理新引用的模型（与 base 语义一致）"""
+    import backend.inference_engine as ie
+    types = {
+        "A": {"post_process": "yolo_relation", "models": [{"model_key": "ka", "model_path": "a.pt", "model_confidence": 0.5}],
+              "rule": {"groups": [{"conditions": [{"left": {"model_key": "ka", "classes": [0]}, "op": "exists"}]}]}},
+        "B": {"post_process": "yolo_relation", "models": [{"model_key": "kb", "model_path": "b.pt", "model_confidence": 0.5}],
+              "rule": {"groups": [{"conditions": [{"left": {"model_key": "kb", "classes": [0]}, "op": "exists"}]}]}},
+    }
+    monkeypatch.setattr(ie.registry, "get", lambda dt: types.get(dt))
+    det = SafetyDetector(device="cpu")
+    calls = []
+    monkeypatch.setattr(det, "_run_model",
+                        lambda mpath, frame, conf, is_pose, core_id=0:
+                        (calls.append(mpath), [{"xyxy": [0, 0, 5, 5], "class_id": 0, "confidence": 0.9}])[1])
+    frame = np.zeros((16, 16, 3), dtype=np.uint8)
+    det.detect(frame, ["A"], camera_id="c1", frame_seq=1)
+    out = det.detect(frame, ["B"], camera_id="c1", frame_seq=1)
+    assert calls == ["a.pt", "b.pt"]
+    assert out["B"]["detected"] is True
 
 
 def test_detect_matches_compose(monkeypatch):
@@ -250,9 +272,9 @@ def compute_conf_floor(detection_types, model_path: str) -> float:
 `SafetyDetector` 新增（把 `detect()` 里第一遍/第二遍循环原样搬入）：
 
 ```python
-    def infer_raw(self, frame: np.ndarray, detection_types: List[str], core_id: int = 0) -> Dict[str, list]:
-        """第一遍：逐模型推理（同帧去重），返回 {model_path: raw}"""
-        raw_by_path: Dict[str, list] = {}
+    def infer_raw(self, frame, detection_types, core_id: int = 0, seed: Dict[str, list] = None) -> Dict[str, list]:
+        """第一遍：逐模型推理（同帧去重），返回 {model_path: raw}；seed 为同帧已有缓存"""
+        raw_by_path: Dict[str, list] = dict(seed) if seed else {}
         for dtype in detection_types:
             type_def = registry.get(dtype)
             if type_def is None:
@@ -301,14 +323,13 @@ def compute_conf_floor(detection_types, model_path: str) -> float:
 ```python
     def detect(self, frame, detection_types, core_id=0, camera_id=None,
                frame_seq=None, roi_map=None):
-        cache = getattr(self, "_raw_cache", None)
-        if camera_id is not None and frame_seq is not None \
-                and cache is not None and cache["key"] == (camera_id, frame_seq):
-            raw_by_path = dict(cache["value"])
-            new_infer = False
-        else:
-            raw_by_path = self.infer_raw(frame, detection_types, core_id)
-            new_infer = bool(raw_by_path)
+        cached = None
+        if camera_id is not None and frame_seq is not None:
+            cache = getattr(self, "_raw_cache", None)
+            if cache is not None and cache["key"] == (camera_id, frame_seq):
+                cached = dict(cache["value"])
+        raw_by_path = self.infer_raw(frame, detection_types, core_id, seed=cached)
+        new_infer = bool(set(raw_by_path) - set(cached or {}))
         if new_infer and camera_id is not None and frame_seq is not None:
             self._raw_cache = {"key": (camera_id, frame_seq), "value": dict(raw_by_path)}
         return self.judge(detection_types, raw_by_path, frame, roi_map)
