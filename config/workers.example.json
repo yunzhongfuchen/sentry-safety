@@ -1,0 +1,11 @@
+{
+  "enabled": false,
+  "shared_token": "change-me",
+  "request_timeout_ms": 3000,
+  "heartbeat_interval_s": 10,
+  "nodes": [
+    {"id": "node1", "name": "BM1684X-1", "base_url": "http://172.16.140.11:8700", "enabled": true},
+    {"id": "node2", "name": "BM1684X-2", "base_url": "http://172.16.140.12:8700", "enabled": true},
+    {"id": "node3", "name": "BM1684X-3", "base_url": "http://172.16.140.13:8700", "enabled": true}
+  ]
+}
