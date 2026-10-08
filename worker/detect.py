@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from typing import Dict, List, Optional, Sequence
@@ -25,17 +26,33 @@ logger = logging.getLogger(__name__)
 
 
 class BModelCache:
-    """bmodel 路径 → BmrtRunner（懒加载、进程内复用、线程安全）。"""
+    """bmodel 路径 → BmrtRunner（懒加载、进程内复用、线程安全）。
 
-    def __init__(self, factory=None):
+    `model_dir`：TaskSpec 里的 `bmodel` 只带文件名（host 的 `bmodels.json` 是跨机器配置，
+    不写节点绝对路径），这里负责解析到节点上的模型目录（默认 /opt/sentry-worker/models）。
+    """
+
+    def __init__(self, factory=None, model_dir: str = ""):
         if factory is None:
             from worker.bmrt_runner import BmrtRunner
             factory = BmrtRunner
         self._factory = factory
+        self.model_dir = str(model_dir or "")
         self._runners: Dict[str, object] = {}
         self._lock = threading.Lock()
 
+    def resolve(self, bmodel_path: str) -> str:
+        """相对路径（含纯文件名）按 model_dir 解析；绝对路径原样返回。"""
+        path = str(bmodel_path)
+        # 节点是 Linux：以 "/" 开头即绝对路径（Windows 上 os.path.isabs 会误判 "/x"）
+        if not self.model_dir or path.startswith("/") or os.path.isabs(path):
+            return path
+        # 用 "/" 拼接：节点是 Linux，且避免 Windows 上 os.path.join 造出反斜杠
+        name = path.replace("\\", "/").rsplit("/", 1)[-1]
+        return f"{self.model_dir.rstrip('/')}/{name}"
+
     def get(self, bmodel_path: str):
+        bmodel_path = self.resolve(bmodel_path)
         with self._lock:
             runner = self._runners.get(bmodel_path)
             if runner is None:
@@ -62,8 +79,11 @@ class WorkerDetector:
     """把 TaskSpec 描述的类型跑成 raw boxes。"""
 
     def __init__(self, model_cache: Optional[BModelCache] = None,
-                 jpeg_quality: int = 85, encode_jpeg=True):
-        self.models = model_cache if model_cache is not None else BModelCache()
+                 jpeg_quality: int = 85, encode_jpeg=True, model_dir: str = ""):
+        if model_cache is not None:
+            self.models = model_cache
+        else:
+            self.models = BModelCache(model_dir=model_dir)
         self.jpeg_quality = int(jpeg_quality)
         self.encode_jpeg = bool(encode_jpeg)
 

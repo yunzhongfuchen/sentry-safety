@@ -79,7 +79,9 @@ class WorkerService:
         self.max_request_age_s = float(self.cfg.get("max_request_age_s", 5.0))
         self.jpeg_quality = int(self.cfg.get("jpeg_quality", 85))
         self.store = store if store is not None else TaskStore(self.cfg.get("task_dir", "/etc/sentry-worker/tasks"))
-        self.detector = detector if detector is not None else WorkerDetector(jpeg_quality=self.jpeg_quality)
+        self.detector = detector if detector is not None else WorkerDetector(
+            jpeg_quality=self.jpeg_quality,
+            model_dir=str(self.cfg.get("model_dir", "/opt/sentry-worker/models")))
         self._capture_factory = capture_factory or (lambda cid, src: CameraCapture(cid, src))
         self.poster = poster if poster is not None else ResultPoster(self.host_url, self.token)
         self._executor = ThreadPoolExecutor(
