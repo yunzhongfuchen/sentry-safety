@@ -6,6 +6,9 @@
   本模块在加载时用 ctypes.sizeof 自检，布局不符即报错（宁可失败也不要静默读错内存）；
 - 推理走官方安全路径：bmrt_tensor() 申请输入/输出 device mem → bm_memcpy_s2d → bmrt_launch_tensor_ex
   → bm_memcpy_d2s。不用 bmrt_launch_data 的输出地址（实测其返回值不能直接构造 bm_device_mem_t）。
+- **bmrt_launch_tensor_ex 是异步的**（头文件原文：CPU program will not be blocked，
+  bm_thread_sync should be called to make sure inference finished）。实测不 sync 时
+  d2s 会读到未写完的输出（同一帧同一输入重复跑会时对时错）→ 每次 launch 后必须 bm_thread_sync。
 
 Windows 上 import 安全：只有真正构造 BmrtRunner 时才去找库。
 """
@@ -214,6 +217,8 @@ def _load_libs() -> Tuple[ctypes.CDLL, ctypes.CDLL]:
         bmlib.bm_memcpy_s2d.restype = ctypes.c_int
         bmlib.bm_memcpy_d2s.argtypes = [ctypes.c_void_p, ctypes.c_void_p, BmDeviceMem]
         bmlib.bm_memcpy_d2s.restype = ctypes.c_int
+        bmlib.bm_thread_sync.argtypes = [ctypes.c_void_p]
+        bmlib.bm_thread_sync.restype = ctypes.c_int
 
         _libs = (bmrt, bmlib)
         logger.info("libbmrt 已加载: %s / %s", bmrt._name, bmlib._name)
@@ -331,6 +336,9 @@ class BmrtRunner:
                 in_tensors, info.input_num, out_tensors, info.output_num, True, False)
             if not ok:
                 raise BmrtUnavailable(f"bmrt_launch_tensor_ex 失败: {self.net_name}")
+            # 该 API 异步返回，必须同步后才能 d2s，否则读到未完成的输出
+            if self.bmlib.bm_thread_sync(self._handle) != 0:
+                raise BmrtUnavailable(f"bm_thread_sync 失败: {self.net_name}")
             outputs = []
             for i in range(info.output_num):
                 np_dtype = _NP_DTYPE.get(self.output_dtypes[i])
