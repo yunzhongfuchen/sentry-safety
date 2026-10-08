@@ -41,15 +41,25 @@ class RemoteManager:
         bypass = {n["id"]: n["base_url"] for n in self.nodes}
         camera_ids = [c["camera_id"] for c in camera_configs]
         assigned = assign_cameras(camera_ids, node_ids)
-        self._camera_to_node = {cid: nid for nid, cams in assigned.items() for cid in cams}
         self._clients = {nid: WorkerClient(url, self.token, self.timeout_ms) for nid, url in bypass.items()}
         specs = {c["camera_id"]: c for c in camera_configs}
-        for cid, nid in self._camera_to_node.items():
-            spec = build_task_spec(specs[cid])
-            if spec is None:
-                logger.warning(f"camera {cid} has no convertible types, skipping remote")
-                continue
-            self._clients[nid].push_task(spec)
+        self._camera_to_node = {}
+        for nid, cams in assigned.items():
+            for cid in cams:
+                if cid not in specs:
+                    continue
+                spec = build_task_spec(specs[cid])
+                if spec is None:
+                    logger.warning(f"camera {cid} has no convertible types, keeping local path")
+                    continue
+                if not self._clients[nid].push_task(spec):
+                    logger.warning(f"camera {cid} task push to {nid} failed, keeping local path")
+                    continue
+                self._camera_to_node[cid] = nid
+        if not self._camera_to_node:
+            logger.warning("RemoteManager: no camera has a convertible task; remote stays off")
+            self._clients = {}
+            return
         logger.info(f"RemoteManager started: {len(self._camera_to_node)} cameras on {len(node_ids)} nodes")
 
     def stop(self) -> None:
