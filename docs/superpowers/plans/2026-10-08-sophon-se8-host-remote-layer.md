@@ -25,7 +25,9 @@
 ### Task 1: bmodel 注册表（config/bmodels.json）
 
 **Files:**
-- Create: `config/bmodels.json`
+- Create: `config/bmodels.example.json`（**纳入版本控制**）
+- 运行时不提交：`config/bmodels.json`（仓库约定 `config/*.json` 为运行期配置，`.gitignore` 第 23 行已忽略；部署时由 example 复制而来）
+- Modify: `.gitignore`（在 `config/*.json` 之后新增 `!config/*.example.json`，使 example 模板正常纳入版本控制）
 - Create: `backend/remote/__init__.py`
 - Create: `backend/remote/bmodel_registry.py`
 - Test: `tests/test_remote_bmodel_registry.py`
@@ -142,7 +144,7 @@ Expected: PASS (3 passed)
 - [ ] **Step 5: Commit**
 
 ```bash
-git add config/bmodels.json backend/remote/__init__.py backend/remote/bmodel_registry.py tests/test_remote_bmodel_registry.py
+git add .gitignore config/bmodels.example.json backend/remote/__init__.py backend/remote/bmodel_registry.py tests/test_remote_bmodel_registry.py
 git commit -m "feat(remote): add bmodel registry mapping model_key to on-node artifacts"
 ```
 
@@ -1213,7 +1215,7 @@ git commit -m "feat(remote): RemoteDetector with in-flight guard and host-side r
 ### Task 9: RemoteManager + 接线（检测分支 + 主服务）
 
 **Files:**
-- Create: `config/workers.json`（样例，`enabled=false`）
+- Create: `config/workers.example.json`（纳入版本控制，`enabled=false`；运行期 `config/workers.json` 不提交——仓库约定忽略 `config/*.json`，且该文件含 token）
 - Create: `backend/remote/remote_manager.py`
 - Modify: `backend/safety_detection/detector_core.py`（`_process_camera` 595 行；新增 `set_remote_detector`/`_process_remote_camera`）
 - Modify: `backend/main_multi.py`（94-95 行 include_router；450 行注册相机之后接线）
@@ -1425,7 +1427,7 @@ class RemoteManager:
         return self._clients.get(nid) if nid else None
 ```
 
-`config/workers.json`（样例，默认关闭）：
+`config/workers.example.json`（样例，默认关闭）：
 
 ```json
 {
@@ -1485,7 +1487,7 @@ Expected: 既有测试全绿（含 Windows 本地路径）
 - [ ] **Step 5: Commit**
 
 ```bash
-git add config/workers.json backend/remote/remote_manager.py backend/safety_detection/detector_core.py backend/main_multi.py tests/test_remote_process_camera.py
+git add config/workers.example.json backend/remote/remote_manager.py backend/safety_detection/detector_core.py backend/main_multi.py tests/test_remote_process_camera.py
 git commit -m "feat(remote): wire remote detection branch and worker manager into main service"
 ```
 
