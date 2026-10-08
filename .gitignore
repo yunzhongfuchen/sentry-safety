@@ -21,6 +21,7 @@ logs/
 
 # Runtime configs (editable at runtime, not versioned)
 config/*.json
+!config/*.example.json
 config/*.bak
 config/*.pre-migration-bak
 
