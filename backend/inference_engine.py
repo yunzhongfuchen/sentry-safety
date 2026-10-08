@@ -7,6 +7,7 @@
 import logging
 import os
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from pathlib import Path
 import numpy as np
@@ -195,6 +196,10 @@ class SafetyDetector:
         self.device = device
         self._cpu_models: Dict[str, Any] = {}          # model_key -> model instance (also holds GPU models)
         self._model_lock = threading.RLock()
+        # 加载失败负缓存与告警去重：多相机高频检测时避免每轮重复解析路径/刷日志
+        self._load_failed: Dict[Tuple[str, str], float] = {}
+        self._load_retry_interval = 60.0
+        self._warned_missing: set = set()
         logger.info(f"SafetyDetector initialized (device={device})")
 
     # ------------------------------------------------------------------
@@ -229,33 +234,46 @@ class SafetyDetector:
                     return dt
             return None
 
+        if model_path in self._cpu_models:
+            return
+
+        fail_key = (device, model_path)
+        now = time.monotonic()
+        last_fail = self._load_failed.get(fail_key)
+        if last_fail is not None and (now - last_fail) < self._load_retry_interval:
+            return  # 负缓存命中：短时间内不重复探测路径/刷日志
+
+        dtype = _first_dtype_by_path(model_path)
+        if dtype is None:
+            self._load_failed[fail_key] = now
+            return
+        path = _resolve_model_path(dtype, model_path)
+
         if device == "gpu":
-            if model_path not in self._cpu_models:
-                dtype = _first_dtype_by_path(model_path)
-                if dtype is None:
-                    return
-                path = _resolve_model_path(dtype, model_path)
-                if path and ULTRALYTICS_AVAILABLE:
-                    model = YOLO(path)
-                    try:
-                        model = model.to("cuda")
-                        logger.info(f"{model_path} GPU model loaded from {path}")
-                    except Exception as e:
-                        logger.warning(f"Failed to move {model_path} to GPU: {e}")
-                    self._cpu_models[model_path] = model
-                else:
-                    logger.warning(f"{model_path} GPU model not found")
+            if path and ULTRALYTICS_AVAILABLE:
+                model = YOLO(path)
+                try:
+                    model = model.to("cuda")
+                    logger.info(f"{model_path} GPU model loaded from {path}")
+                except Exception as e:
+                    logger.warning(f"Failed to move {model_path} to GPU: {e}")
+                self._cpu_models[model_path] = model
+                self._load_failed.pop(fail_key, None)
+                self._warned_missing.discard(model_path)
+            else:
+                reason = "" if ULTRALYTICS_AVAILABLE else " (ultralytics unavailable)"
+                logger.warning(f"{model_path} GPU model not found{reason}")
+                self._load_failed[fail_key] = now
         else:
-            if model_path not in self._cpu_models:
-                dtype = _first_dtype_by_path(model_path)
-                if dtype is None:
-                    return
-                path = _resolve_model_path(dtype, model_path)
-                if path and ULTRALYTICS_AVAILABLE:
-                    self._cpu_models[model_path] = YOLO(path)
-                    logger.info(f"{model_path} CPU model loaded from {path}")
-                else:
-                    logger.warning(f"{model_path} model not found")
+            if path and ULTRALYTICS_AVAILABLE:
+                self._cpu_models[model_path] = YOLO(path)
+                logger.info(f"{model_path} CPU model loaded from {path}")
+                self._load_failed.pop(fail_key, None)
+                self._warned_missing.discard(model_path)
+            else:
+                reason = "" if ULTRALYTICS_AVAILABLE else " (ultralytics unavailable)"
+                logger.warning(f"{model_path} model not found{reason}")
+                self._load_failed[fail_key] = now
 
     def _load_person_model(self, device: str = None) -> None:
         """加载通用人员检测模型（yolov8n.pt），按 gpu>cpu 自动适应"""
@@ -309,7 +327,9 @@ class SafetyDetector:
             model = self._cpu_models.get(model_path)
 
         if model is None:
-            logger.warning(f"Model {model_path} not loaded")
+            if model_path not in self._warned_missing:
+                self._warned_missing.add(model_path)
+                logger.warning(f"Model {model_path} not loaded")
             return None if is_pose else []
         if is_pose:
             return model

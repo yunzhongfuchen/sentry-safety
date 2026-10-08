@@ -147,6 +147,78 @@ class TestEnsureModelsLoaded:
         assert len(load_calls) == 3
 
 
+class TestModelLoadNegativeCache:
+    """模型加载失败负缓存：高频检测下不重复探测路径/刷日志"""
+
+    def test_missing_model_not_retried_within_interval(
+        self, detector, fake_registry, monkeypatch, caplog
+    ):
+        """文件缺失时，重试间隔内只探测/告警一次"""
+        import backend.inference_engine as ie_mod
+
+        calls = []
+
+        def counting_resolve(dtype, model_path):
+            calls.append(model_path)
+            return None
+
+        monkeypatch.setattr(ie_mod, "_resolve_model_path", counting_resolve)
+
+        with caplog.at_level("WARNING", logger="backend.inference_engine"):
+            detector.ensure_models_loaded(["fire"])
+            detector.ensure_models_loaded(["fire"])
+            detector.ensure_models_loaded(["fire"])
+
+        assert calls == ["fire_smoke.pt"]
+        warnings = [r.getMessage() for r in caplog.records if "not found" in r.getMessage()]
+        assert len(warnings) == 1
+        assert (("cpu", "fire_smoke.pt") in detector._load_failed)
+
+    def test_missing_model_retried_after_interval(self, detector, fake_registry, monkeypatch):
+        """重试间隔过后允许再次探测（例如模型文件后来才就位）"""
+        import backend.inference_engine as ie_mod
+
+        calls = []
+
+        def counting_resolve(dtype, model_path):
+            calls.append(model_path)
+            return None
+
+        monkeypatch.setattr(ie_mod, "_resolve_model_path", counting_resolve)
+        detector._load_retry_interval = 0.0
+
+        detector.ensure_models_loaded(["fire"])
+        detector.ensure_models_loaded(["fire"])
+
+        assert calls == ["fire_smoke.pt", "fire_smoke.pt"]
+
+    def test_load_success_clears_negative_cache(self, detector, fake_registry, monkeypatch, tmp_path):
+        """加载成功后清除负缓存与告警去重标记"""
+        import backend.inference_engine as ie_mod
+
+        (tmp_path / "fire_smoke.pt").touch()
+        monkeypatch.setattr(ie_mod, "WEIGHTS_DIR", tmp_path)
+        monkeypatch.setattr(ie_mod, "ULTRALYTICS_AVAILABLE", True)
+        monkeypatch.setattr(ie_mod, "YOLO", lambda path: MagicMock())
+
+        detector.ensure_models_loaded(["fire"])
+
+        assert "fire_smoke.pt" in detector._cpu_models
+        assert ("cpu", "fire_smoke.pt") not in detector._load_failed
+
+    def test_run_model_warns_once_when_missing(self, detector, fake_registry, caplog):
+        """_run_model 缺模型时只告警一次，避免每轮刷屏"""
+        frame = np.zeros((32, 32, 3), dtype=np.uint8)
+
+        with caplog.at_level("WARNING", logger="backend.inference_engine"):
+            first = detector._run_model("fire_smoke.pt", frame, 0.25, False, 0)
+            second = detector._run_model("fire_smoke.pt", frame, 0.25, False, 0)
+
+        assert first == [] and second == []
+        warnings = [r.getMessage() for r in caplog.records if "not loaded" in r.getMessage()]
+        assert len(warnings) == 1
+
+
 class TestDetectDispatch:
     """detect() 注册表驱动分发"""
 
