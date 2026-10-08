@@ -6,6 +6,7 @@
   "task_dir": "/etc/sentry-worker/tasks",
   "model_dir": "/opt/sentry-worker/models",
   "max_concurrency": 4,
+  "max_inflight": 8,
   "max_request_age_s": 5.0,
   "jpeg_quality": 85,
   "log_level": "INFO"

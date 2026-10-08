@@ -155,6 +155,45 @@ def test_detect_rejects_unknown_camera_and_bad_request(tmp_path):
     svc.stop()
 
 
+def test_detect_returns_busy_when_inflight_saturated(tmp_path):
+    """在途达上限时快速返回 busy，不入队、不触发推理。"""
+    det = FakeDetector()
+    svc = _service(tmp_path, detector=det)
+    svc.handle_task(_spec())
+    svc._max_inflight = 1
+    svc._inflight = 1  # 模拟已有一个在途
+    code, body = svc.handle_detect({"camera_id": "cam1", "types": ["fire"],
+                                    "request_id": "r-busy", "ts": time.time()})
+    assert (code, body["status"]) == (200, "busy")
+    assert svc.stats["rejected_busy"] == 1
+    assert det.calls == []
+    svc.stop()
+
+
+def test_inflight_slot_is_released_after_detect(tmp_path):
+    """每个请求结束后必须归还在途名额，否则会永久 busy。"""
+    svc = _service(tmp_path)
+    svc.handle_task(_spec())
+    svc.handle_detect({"camera_id": "cam1", "types": ["fire"],
+                       "request_id": "r1", "ts": time.time()})
+    assert _wait(lambda: svc._inflight == 0)
+    svc.stop()
+
+
+def test_server_backlog_raised_above_stdlib_default(tmp_path):
+    """stdlib 默认 request_queue_size=5，突发并发会被 SYN 重传/复位；需调大。"""
+    svc = _service(tmp_path)
+    server = svc.make_server()
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        assert server.request_queue_size >= 64
+    finally:
+        server.shutdown()
+        server.server_close()
+        svc.stop()
+
+
 def test_detect_skips_stale_requests(tmp_path):
     det, poster = FakeDetector(), FakePoster()
     svc = _service(tmp_path, detector=det, poster=poster)

@@ -69,6 +69,15 @@ class ResultPoster:
                 time.sleep(0.2)
 
 
+class WorkerHTTPServer(ThreadingHTTPServer):
+    """stdlib 默认 listen backlog 只有 5；突发并发下 accept 队列满会触发 SYN 重传
+    （表现为客户端 ack 延迟约 1s）甚至连接复位。调大 backlog 以吸收突发。"""
+
+    request_queue_size = 128
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class WorkerService:
     def __init__(self, config: dict, detector=None, capture_factory=None,
                  poster=None, store=None):
@@ -88,12 +97,16 @@ class WorkerService:
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(self.cfg.get("max_concurrency", 4))),
             thread_name_prefix="worker-detect")
+        # 在途（排队 + 执行中）上限：超过则快速返回 busy，避免队列/内存无界增长
+        self._max_inflight = max(2, int(self.cfg.get(
+            "max_inflight", max(1, int(self.cfg.get("max_concurrency", 4))) * 2)))
+        self._inflight = 0
         self._captures: Dict[str, object] = {}
         self._lock = threading.Lock()
         self._server: Optional[ThreadingHTTPServer] = None
         self._started_at = time.time()
         self.stats = {"detect": 0, "detect_error": 0, "no_frame": 0, "stale": 0,
-                      "post_ok": 0, "post_fail": 0, "rejected_token": 0}
+                      "post_ok": 0, "post_fail": 0, "rejected_token": 0, "rejected_busy": 0}
         # 推理时延（毫秒）：滑动窗口 p50/p95/max + 进程累计均值
         self._lat = deque(maxlen=512)
         self._last_infer_ms: Optional[float] = None
@@ -226,10 +239,24 @@ class WorkerService:
             cap = self._captures.get(cam)
         if cap is None:
             return 404, {"status": "error", "detail": f"相机 {cam} 无采集"}
+        with self._lock:
+            if self._inflight >= self._max_inflight:
+                self.stats["rejected_busy"] += 1
+                logger.info("worker 在途已达上限，返回 busy request_id=%s inflight=%d",
+                            rid, self._inflight)
+                return 200, {"status": "busy", "request_id": rid}
+            self._inflight += 1
         self._executor.submit(self._do_detect, spec, cap, cam, list(dtypes), rid)
         return 200, {"status": "accepted", "request_id": rid}
 
     def _do_detect(self, spec: dict, cap, camera_id: str, dtypes: list, rid: str):
+        try:
+            self._do_detect_inner(spec, cap, camera_id, dtypes, rid)
+        finally:
+            with self._lock:
+                self._inflight = max(0, self._inflight - 1)
+
+    def _do_detect_inner(self, spec: dict, cap, camera_id: str, dtypes: list, rid: str):
         self.stats["detect"] += 1
         try:
             frame, seq = cap.latest()
@@ -321,7 +348,7 @@ class WorkerService:
         return Handler
 
     def make_server(self) -> ThreadingHTTPServer:
-        server = ThreadingHTTPServer((self.bind, self.port), self.make_handler())
+        server = WorkerHTTPServer((self.bind, self.port), self.make_handler())
         server.daemon_threads = True
         self._server = server
         return server

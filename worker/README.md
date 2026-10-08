@@ -12,7 +12,7 @@
 | 路径 | 说明 |
 |---|---|
 | `/opt/sentry-worker/worker/agent.py` | 服务入口（systemd 启动它） |
-| `/etc/sentry-worker/worker.json` | 配置：`token`、`host_url`(主机回调地址)、`port`、`task_dir`、`max_concurrency`、`jpeg_quality` |
+| `/etc/sentry-worker/worker.json` | 配置：`token`、`host_url`(主机回调地址)、`port`、`task_dir`、`max_concurrency`、`max_inflight`(在途上限，超出快速返回 `busy`)、`jpeg_quality` |
 | `/var/lib/sentry-worker/tasks/*.json` | 主机下发的 TaskSpec（重启自恢复） |
 | `/opt/sentry-worker/models/` | bmodel 存放处（TaskSpec 里的 `bmodel` 字段为文件名） |
 | `/etc/systemd/system/sentry-worker.service` | systemd 单元 |
