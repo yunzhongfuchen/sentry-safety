@@ -41,7 +41,7 @@ def fake_registry(tmp_path, monkeypatch):
 def detector():
     """创建 SafetyDetector 实例（CPU 模式，不加载真实模型）"""
     from backend.inference_engine import SafetyDetector
-    return SafetyDetector(npu_cores=0, device="cpu")
+    return SafetyDetector(device="cpu")
 
 
 class TestResolveModelPath:
@@ -57,20 +57,9 @@ class TestResolveModelPath:
         # _resolve_model_path 应搜索到 tmp_path 下的文件
         import backend.inference_engine as ie_mod
         monkeypatch.setattr(ie_mod, "WEIGHTS_DIR", tmp_path)
-        result = _resolve_model_path("fire", "fire_smoke.pt", use_npu=False)
+        result = _resolve_model_path("fire", "fire_smoke.pt")
         assert result is not None
         assert "fire_smoke" in result
-
-    def test_resolve_npu_path(self, fake_registry, tmp_path, monkeypatch):
-        """NPU 环境同样从注册表 model_path 解析（不再有独立 npu 路径字段）"""
-        from backend.inference_engine import _resolve_model_path
-        model_file = tmp_path / "fire_smoke.pt"
-        model_file.touch()
-        import backend.inference_engine as ie_mod
-        monkeypatch.setattr(ie_mod, "WEIGHTS_DIR", tmp_path)
-        result = _resolve_model_path("fire", "fire_smoke.pt", use_npu=True)
-        assert result is not None
-        assert "fire_smoke.pt" in result
 
     def test_resolve_picks_requested_model_path(self, fake_registry, tmp_path, monkeypatch):
         """同一 dtype 含多个 model_path 时按传入的 model_path 精确解析"""
@@ -121,7 +110,7 @@ class TestResolveModelPath:
         import backend.inference_engine as ie_mod
         monkeypatch.setattr(ie_mod, "WEIGHTS_DIR", tmp_path / "weights")
         monkeypatch.setattr(ie_mod, "PROJECT_ROOT", tmp_path)
-        result = _resolve_model_path("fire", "fire_smoke.pt", use_npu=False)
+        result = _resolve_model_path("fire", "fire_smoke.pt")
         # 文件不存在于任何候选路径，应返回 None
         assert result is None
 

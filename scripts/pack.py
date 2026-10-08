@@ -26,7 +26,7 @@ EXCLUDE_TOP_DIRS = {
 EXCLUDE_ANY_DIRS = {"__pycache__", ".mypy_cache"}
 
 # 排除文件扩展名（权重、运行日志）
-EXCLUDE_EXTS = {".pt", ".onnx", ".rknn", ".log", ".pid"}
+EXCLUDE_EXTS = {".pt", ".onnx", ".log", ".pid"}
 
 # 根目录下排除的具体文件
 EXCLUDE_ROOT_FILES = {

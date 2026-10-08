@@ -36,7 +36,7 @@ class TestAddModel:
 
 class TestUpdateDelete:
     def test_update_model_metadata(self, reg):
-        key = reg.add_model(file="m.rknn", name="旧名", post_process="yolo_box", class_names={})
+        key = reg.add_model(file="m.pt", name="旧名", post_process="yolo_box", class_names={})
         reg.update_model(key, {"name": "新名", "class_names": {"0": "leak"}})
         assert reg.get(key)["name"] == "新名"
         assert reg.get(key)["class_names"] == {"0": "leak"}

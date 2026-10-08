@@ -290,25 +290,21 @@ class TestUploadModel:
             assert call[0][1]["models"] == [{"model_key": "test_model", "model_confidence": 0.5}]
             assert call[0][1]["rule"] == {"groups": [{"conditions": [{"left": {"model_key": "test_model"}, "op": "exists"}]}]}
 
-    def test_upload_rknn_model_success(self, client, tmp_path):
+    def test_upload_rknn_model_rejected(self, client, tmp_path):
+        """RK3588 RKNN 支持已移除：.rknn 上传必须被拒绝。"""
         mock_registry = MagicMock()
-        mock_registry.get.return_value = {"label": "明火", "models": [{"model_key": "test_model", "model_confidence": 0.3}]}
         mock_mr = self._mock_model_registry("test_model.rknn")
 
         with patch("backend.safety_detection.api.registry", mock_registry), \
-             patch("backend.safety_detection.api.model_registry", mock_mr), \
-             patch("backend.safety_detection.api.parse_model_metadata", return_value={}):
+             patch("backend.safety_detection.api.model_registry", mock_mr):
             resp = client.post(
                 "/detector/types/fire/model",
                 files={"file": ("test_model.rknn", io.BytesIO(b"rknn"), "application/octet-stream")}
             )
-            assert resp.status_code == 200
-            assert resp.json()["model_key"] == "test_model"
-            mock_mr.save_model_file.assert_called_once_with("test_model.rknn", b"rknn")
-            mock_registry.update_type.assert_called_once()
-            call = mock_registry.update_type.call_args
-            assert call[0][1]["models"] == [{"model_key": "test_model", "model_confidence": 0.5}]
-            assert call[0][1]["rule"] == {"groups": [{"conditions": [{"left": {"model_key": "test_model"}, "op": "exists"}]}]}
+            assert resp.status_code == 400
+            assert resp.json()["error"] == "Only .pt files are allowed"
+            mock_mr.save_model_file.assert_not_called()
+            mock_registry.update_type.assert_not_called()
 
     def test_upload_reuses_existing_model_entry(self, client):
         mock_registry = MagicMock()

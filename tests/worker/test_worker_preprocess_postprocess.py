@@ -1,17 +1,16 @@
-"""worker 预处理/后处理与主机现状的 parity 单测（离线，Windows 可跑）。
+"""worker 预处理/后处理单测（离线，Windows 可跑）。
 
-目的：remote 路径产出的 raw boxes / 输入张量必须与本地路径**逐值一致**，
-否则 relation 判定与精度门都会漂。
+原实现以主机 RKNN 路径（`_preprocess` / `_postprocess_rknn` / `_iou` / `_nms_boxes`）
+为 parity 参考；该路径已随 RK3588 移除，这里改为对 worker 自身行为做独立断言。
 """
 import numpy as np
 import pytest
 
-from backend.inference_engine import SafetyDetector, _iou, _nms_boxes
 from worker import postprocess as pp
 from worker import preprocess as pre
 
 
-# ---------------------------------------------------------------- 后处理 parity
+# ---------------------------------------------------------------- 后处理
 
 def _fake_yolo_output(nc=80, anchors=200, seed=0):
     rng = np.random.default_rng(seed)
@@ -22,16 +21,27 @@ def _fake_yolo_output(nc=80, anchors=200, seed=0):
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2, 7])
-@pytest.mark.parametrize("orig_shape,conf", [((1080, 1920), 0.5), ((720, 1280), 0.25), ((480, 640), 0.9)])
-def test_decode_yolo_matches_host_postprocess_rknn(seed, orig_shape, conf):
+@pytest.mark.parametrize("orig_shape", [(1080, 1920), (720, 1280), (480, 640)])
+def test_decode_yolo_box_shape_and_schema(seed, orig_shape):
+    got = pp.decode_yolo(_fake_yolo_output(seed=seed), orig_shape, conf_floor=0.5)
+    assert isinstance(got, list)
+    for b in got:
+        assert set(b) == {"xyxy", "class_id", "confidence"}
+        assert len(b["xyxy"]) == 4
+        assert 0 <= b["class_id"] < 80
+
+
+@pytest.mark.parametrize("seed", [0, 4, 9])
+def test_decode_yolo_conf_floor_is_monotonic(seed):
     outputs = _fake_yolo_output(seed=seed)
-    host = SafetyDetector._postprocess_rknn(outputs, orig_shape, conf_threshold=conf)
-    mine = pp.decode_yolo(outputs, orig_shape, conf_floor=conf)
-    assert mine == host
+    low = pp.decode_yolo(outputs, (720, 1280), conf_floor=0.1)
+    high = pp.decode_yolo(outputs, (720, 1280), conf_floor=0.8)
+    assert len(high) <= len(low)
+    assert all(b["confidence"] >= 0.8 for b in high)
 
 
 def test_decode_yolo_accepts_2d_output_and_rejects_junk():
-    """2 维输出是相对主机的**有意**放宽（bmodel 可能不带 batch 维），独立断言其行为。"""
+    """2 维输出是相对主机的有意放宽（bmodel 可能不带 batch 维），独立断言其行为。"""
     outputs = _fake_yolo_output(seed=3)
     two_d = [outputs[0][0]]
     got = pp.decode_yolo(two_d, (720, 1280), conf_floor=0.4)
@@ -42,20 +52,20 @@ def test_decode_yolo_accepts_2d_output_and_rejects_junk():
     assert pp.decode_yolo([np.zeros((2, 2, 2, 2), np.float32)], (720, 1280)) == []
 
 
-@pytest.mark.parametrize("seed", [0, 5, 11])
-def test_nms_and_iou_match_host(seed):
-    rng = np.random.default_rng(seed)
-    boxes = []
-    for _ in range(30):
-        x1, y1 = rng.integers(0, 300, size=2)
-        x2, y2 = x1 + rng.integers(5, 200), y1 + rng.integers(5, 200)
-        boxes.append({"xyxy": [int(x1), int(y1), int(x2), int(y2)],
-                      "class_id": int(rng.integers(0, 3)),
-                      "confidence": float(rng.uniform(0, 1))})
-    assert pp.nms_boxes(list(boxes)) == _nms_boxes(list(boxes))
-    for a, b in zip(boxes[:10], boxes[10:20]):
-        assert pp.iou(a["xyxy"], b["xyxy"]) == pytest.approx(_iou(a["xyxy"], b["xyxy"]), abs=1e-12)
+def test_nms_boxes_dedupes_by_confidence():
+    boxes = [
+        {"xyxy": [0, 0, 100, 100], "class_id": 0, "confidence": 0.9},
+        {"xyxy": [5, 5, 100, 100], "class_id": 0, "confidence": 0.8},      # 高度重叠 -> 被抑制
+        {"xyxy": [500, 500, 600, 600], "class_id": 0, "confidence": 0.7},  # 远离 -> 保留
+    ]
+    kept = pp.nms_boxes([dict(b) for b in boxes])
+    assert [b["confidence"] for b in kept] == [0.9, 0.7]
     assert pp.nms_boxes([]) == []
+
+
+def test_iou_identical_and_disjoint():
+    assert pp.iou([0, 0, 10, 10], [0, 0, 10, 10]) == pytest.approx(1.0)
+    assert pp.iou([0, 0, 10, 10], [100, 100, 110, 110]) == 0.0
     assert pp.iou([0, 0, 0, 0], [0, 0, 0, 0]) == 0.0
 
 
@@ -72,9 +82,17 @@ def _frame(h=180, w=320, seed=1):
     return rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
 
 
-def test_preprocess_float32_matches_host_resize_and_rgb():
+def _ref_nhwc(frame, size):
+    """主机等价参考：resize 到 size + BGR->RGB 的 uint8 NHWC。"""
+    import cv2
+    img = cv2.resize(frame, size)
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    return np.expand_dims(img, axis=0)
+
+
+def test_preprocess_float32_matches_resize_and_rgb():
     frame = _frame()
-    host = SafetyDetector._preprocess(frame, (640, 640))        # uint8 NHWC
+    host = _ref_nhwc(frame, (640, 640))
     mine = pre.preprocess(frame, [1, 3, 640, 640], pre.BM_FLOAT32)
     assert mine.dtype == np.float32
     assert mine.shape == (1, 3, 640, 640)
@@ -86,19 +104,17 @@ def test_preprocess_uint8_scale_one_is_raw_pixels():
     frame = _frame()
     out = pre.preprocess(frame, [1, 3, 64, 64], pre.BM_UINT8, scale=1.0)
     assert out.dtype == np.uint8 and out.shape == (1, 3, 64, 64)
-    host = SafetyDetector._preprocess(frame, (64, 64))
+    host = _ref_nhwc(frame, (64, 64))
     assert np.array_equal(out, np.transpose(host[0], (2, 0, 1))[None, ...])
 
 
 def test_preprocess_pixel_scale_255_matches_normalized_input():
-    """pixel_scale=1/255 + float32 应等于 ultralytics/tpu-mlir 期望的 0..1 输入。"""
+    """pixel_scale=1/255 + float32 应得到 0..1 输入（与 ultralytics/tpu-mlir 期望一致）。"""
     frame = _frame()
-    out = pre.preprocess(frame, [1, 3, 64, 64], pre.BM_FLOAT32,
-                         pixel_scale=1.0 / 255.0)
-    host = SafetyDetector._preprocess(frame, (64, 64))
+    out = pre.preprocess(frame, [1, 3, 64, 64], pre.BM_FLOAT32, pixel_scale=1.0 / 255.0)
+    host = _ref_nhwc(frame, (64, 64))
     expected = np.transpose(host[0].astype(np.float32), (2, 0, 1))[None, ...] / 255.0
     assert out.dtype == np.float32
-    # 乘 1/255 与除 255 在 float32 下最多差 1 ulp
     assert np.allclose(out, expected, atol=1e-6, rtol=0)
     assert 0.0 <= out.min() and out.max() <= 1.0
 
@@ -112,11 +128,11 @@ def test_preprocess_default_pixel_scale_keeps_legacy_behaviour():
 
 
 def test_preprocess_uint8_quant_with_pixel_scale():
-    """uint8 量化：pixel_scale 与 bmodel scale 相同 ⇒ 回到 0..255 原始像素域。"""
+    """uint8 量化：pixel_scale 与 bmodel scale 相同 ==> 回到 0..255 原始像素域。"""
     frame = _frame()
     out = pre.preprocess(frame, [1, 3, 32, 32], pre.BM_UINT8,
                          scale=1.0 / 255.0, pixel_scale=1.0 / 255.0)
-    host = SafetyDetector._preprocess(frame, (32, 32))
+    host = _ref_nhwc(frame, (32, 32))
     assert out.dtype == np.uint8
     assert np.array_equal(out, np.transpose(host[0], (2, 0, 1))[None, ...])
 

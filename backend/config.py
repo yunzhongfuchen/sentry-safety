@@ -37,14 +37,9 @@ YOLO_MODEL = os.getenv("YOLO_MODEL", "yolov8n.pt")
 # 检测置信度
 DETECTION_CONFIDENCE = float(os.getenv("DETECTION_CONFIDENCE", "0.5"))
 
-# 检测设备: cpu | cuda | npu (RK3588)
+# 检测设备: cpu | cuda
 DETECTION_DEVICE = os.getenv("DETECTION_DEVICE", "cpu")
 
-# RKNN 模型路径 (NPU 模式使用)
-RKNN_MODEL = os.getenv("RKNN_MODEL", "models/yolov8n.rknn")
-
-# RKNN 核心分配模式: auto | manual
-RKNN_CORE_MODE = os.getenv("RKNN_CORE_MODE", "auto")
 
 # ==================== GPU 动态调度器配置 ====================
 USE_GPU_SCHEDULER = os.getenv("USE_GPU_SCHEDULER", "false").lower() == "true"

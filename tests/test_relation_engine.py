@@ -17,7 +17,7 @@ class _FakeRegistry:
 
 
 def _make_detector(monkeypatch, types, raw_map, calls):
-    det = SafetyDetector(npu_cores=0, device="cpu")
+    det = SafetyDetector(device="cpu")
     monkeypatch.setattr("backend.inference_engine.registry", _FakeRegistry(types))
 
     def fake_run(model_path, frame, conf, is_pose, core_id=0):

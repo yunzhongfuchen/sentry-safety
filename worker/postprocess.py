@@ -1,15 +1,13 @@
-"""worker 侧 YOLO 后处理：与主机现状逐一对齐（Plan 2 D5）。
+"""worker 侧 YOLO 后处理（bmodel 输出解码）。
 
-主机侧对应实现：`backend/inference_engine.SafetyDetector._postprocess_rknn`、
-`_nms_boxes`、`_iou`。为保证 remote 与本地结果一致，这里是**逐行等价**的复刻
-（含主机 `_iou` 中 `y2 = min(box_b[3], box_b[3])` 的写法——见 ledger 的 F4，
-该 bug 待与主机一起修；在那之前必须保持 parity）。
+输出框格式与主机本地路径一致：{"xyxy": [int, int, int, int], "class_id": int, "confidence": float}
 
-输出框格式与主机完全一致：{"xyxy": [int, int, int, int], "class_id": int, "confidence": float}
+接收 3 维 (1, 4+nc, anchors) 与 2 维 (4+nc, anchors) 输出（tpu-mlir 导出的 bmodel
+可能不带 batch 维）。
 
-与主机的唯一**有意**差异：本实现同时接受 3 维 (1, 4+nc, anchors) 与 2 维 (4+nc, anchors) 输出
-（tpu-mlir 导出的 bmodel 可能不带 batch 维）；主机 `_postprocess_rknn` 只接受 3 维。
-3 维路径与主机逐值一致（由 parity 单测保证）。
+注意：`iou()` 目前保留 `y2 = min(box_b[3], box_b[3])` 的历史写法——原先是为与主机
+`backend.inference_engine._iou` 保持逐值 parity（ledger F4）。主机 RKNN 路径已随
+RK3588 移除，该 parity 约束不再存在；是否修正该写法待定（见 notes/rknn-removal）。
 """
 from __future__ import annotations
 
@@ -19,7 +17,7 @@ import numpy as np
 
 
 def iou(box_a: Sequence[int], box_b: Sequence[int]) -> float:
-    """等价于主机 `backend.inference_engine._iou`（含其 y2 写法，见模块 docstring）。"""
+    """两个 xyxy 框的 IoU（保留历史 y2 写法，见模块 docstring）。"""
     x1 = max(box_a[0], box_b[0])
     y1 = max(box_a[1], box_b[1])
     x2 = min(box_a[2], box_b[2])
@@ -32,7 +30,7 @@ def iou(box_a: Sequence[int], box_b: Sequence[int]) -> float:
 
 
 def nms_boxes(boxes: List[dict], threshold: float = 0.45) -> List[dict]:
-    """等价于主机 `_nms_boxes`（跨类别，按置信度贪心）。"""
+    """跨类别、按置信度贪心的贪心 NMS。"""
     if not boxes:
         return boxes
     boxes = sorted(boxes, key=lambda x: x["confidence"], reverse=True)
@@ -46,7 +44,7 @@ def nms_boxes(boxes: List[dict], threshold: float = 0.45) -> List[dict]:
 
 def decode_yolo(outputs: Iterable[np.ndarray], orig_shape, conf_floor: float = 0.5,
                 input_size: int = 640, nms_threshold: float = 0.45) -> List[dict]:
-    """解码 YOLO 输出（与主机 `_postprocess_rknn` 等价）。
+    """解码 YOLO 输出（bmodel 输出 -> xyxy 框）。
 
     outputs[0] 形如 (1, 4+nc, anchors) 或 (4+nc, anchors)；坐标为输入尺寸下的像素。
     orig_shape = (h, w) 原始帧。

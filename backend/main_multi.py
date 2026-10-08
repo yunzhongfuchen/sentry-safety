@@ -1,6 +1,6 @@
 """
 Sentry 多摄像头版本主程序
-支持 RK3588 边缘端部署，多路视频流并行处理
+支持多路视频流并行处理；主服务可编排 BM1684X 远端推理 worker
 """
 
 import asyncio
@@ -41,11 +41,6 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-# 终极修复：RK3588 conda 等边缘环境中，某些库（如 coloredlogs、uvicorn 特定版本）
-# 会重新加载或污染 logging 模块，导致 _nameToLevel 被清空。
-# 在 torch 导入前强制 reload 标准 logging 模块，恢复其原始内部状态。
-import importlib
-importlib.reload(logging)
 logging.basicConfig(
     level=logging.WARNING,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -57,7 +52,7 @@ logger.setLevel(logging.INFO)
 try:
     from camera_manager import CameraManager, CameraConfig
     from inference_engine import SafetyDetector, detect_best_device
-    from safety_detection.detector_core import MultiDetector, CorePinnedStrategy, SerialStrategy, select_detection_strategy
+    from safety_detection.detector_core import MultiDetector, SerialStrategy, select_detection_strategy
     from vlm_queue import VLMQueue
     from vlm_inspector import VLMInspector
     from understander import VideoUnderstander
@@ -347,13 +342,12 @@ def init_components():
 
     log_message(f"Registered {len(camera_configs_data)} cameras")
 
-    # 3. 检测设备优先级: GPU > NPU > CPU
-    device, npu_cores = detect_best_device()
-    use_npu = device == "npu"
-    log_message(f"Detection device: {device}, npu_cores={npu_cores}")
+    # 3. 检测设备优先级: GPU > CPU（RK3588 NPU 已移除）
+    device = detect_best_device()
+    log_message(f"Detection device: {device}")
 
     # 4. 初始化 SafetyDetector
-    safety_detector = SafetyDetector(npu_cores=npu_cores, device=device)
+    safety_detector = SafetyDetector(device=device)
     app.state.safety_detector = safety_detector
     # 懒加载所有摄像头启用的模型类型
     all_enabled_types: set = set()
@@ -382,9 +376,9 @@ def init_components():
         max_concurrent=_global_settings.get("vlm_max_concurrent", 3),
     )
 
-    # 6. 选择调度策略（auto=按核数，parallel=CorePinned，serial=Serial）
+    # 6. 选择调度策略（当前统一 SerialStrategy）
     strategy = select_detection_strategy(
-        _global_settings.get("detection_strategy", "auto"), npu_cores
+        _global_settings.get("detection_strategy", "auto")
     )
     log_message(f"Using {type(strategy).__name__}")
 
@@ -440,7 +434,6 @@ def init_components():
     selected_camera_display = SelectedCameraDisplay(
         camera_manager=camera_manager,
         stream_server=stream_server,
-        npu_cores=npu_cores,
         device=device,
         display_types=display_types,
         display_interval=display_interval,
@@ -501,7 +494,7 @@ def init_components():
                 first_model_path = models[0].get("model_path")
                 if not first_model_path:
                     continue
-                model_path = _resolve_model_path(dtype, first_model_path, use_npu=False)
+                model_path = _resolve_model_path(dtype, first_model_path)
                 if not model_path:
                     continue
                 classes = type_def.get("classes")
@@ -1574,8 +1567,8 @@ async def models_page():
 async def get_system_mode():
     """获取当前运行模式和检测设备"""
     mode = os.environ.get("SENTRY_MODE", "multi")
-    device, npu_cores = detect_best_device()
-    return {"mode": mode, "device": device, "npu_cores": npu_cores}
+    device = detect_best_device()
+    return {"mode": mode, "device": device}
 
 
 @app.get("/autostart")
@@ -1663,7 +1656,6 @@ class SelectedCameraDisplay:
         self,
         camera_manager,
         stream_server,
-        npu_cores: int,
         device: str,
         display_types: Optional[Dict[str, bool]] = None,
         display_interval: float = 1.0,
@@ -1671,7 +1663,6 @@ class SelectedCameraDisplay:
     ):
         self.camera_manager = camera_manager
         self.stream_server = stream_server
-        self._npu_cores = npu_cores
         self._device = device
         self._display_types: Dict[str, bool] = dict(display_types) if display_types else {}
         self._display_interval: float = self._clamp_display_interval(display_interval)
@@ -1910,7 +1901,6 @@ class SelectedCameraDisplay:
 
         GIL 竞争说明：本循环在独立 daemon 线程（selected-camera-detect）中运行，
         与显示线程（selected-camera-display）完全解耦。
-        - NPU 模式：重计算由 RKNNLite 在硬件侧完成，不持有 GIL，影响可忽略。
         - CPU/GPU 模式：ultralytics/YOLO predict() 在内部使用 PyTorch，
           GIL 释放粒度足以让显示线程以 25 FPS 正常运行，实测无明显抖动。
         因此本线程直接调用 safety_detector.detect()，无需 subprocess 隔离。

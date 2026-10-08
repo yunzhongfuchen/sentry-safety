@@ -1,6 +1,6 @@
 """
 多类型安全检测调度器
-支持策略模式调度（CorePinnedStrategy / SerialStrategy）
+支持策略模式调度（SerialStrategy）
 管理每摄像头每类型的独立调度、连续计数、冷却、VLM 提交
 """
 
@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw, ImageFont
 from backend import config
 from backend.detection_registry import registry
 from backend.frame_utils import encode_frame_to_jpg
-from inference_engine import SafetyDetector, detect_npu_cores
+from inference_engine import SafetyDetector
 
 logger = logging.getLogger(__name__)
 
@@ -253,74 +253,6 @@ class DetectionStrategy(ABC):
         ...
 
 
-class CorePinnedStrategy(DetectionStrategy):
-    """NPU 核心绑定策略：每个 NPU 核心一个线程"""
-
-    def __init__(self):
-        self._running = False
-        self._threads: List[threading.Thread] = []
-        self._npu_cores = detect_npu_cores()
-
-    def run(self, detector: "MultiDetector") -> None:
-        self._running = True
-        camera_ids = list(detector.camera_manager.get_camera_ids())
-        if not camera_ids:
-            logger.warning("No cameras registered, strategy idle")
-            return
-        groups = self._group_cameras(camera_ids, self._npu_cores)
-        for core_id, group in enumerate(groups):
-            if not group:
-                continue
-            t = threading.Thread(
-                target=self._worker_loop,
-                args=(detector, group, core_id),
-                daemon=True,
-                name=f"detector-core-{core_id}",
-            )
-            t.start()
-            self._threads.append(t)
-        logger.info(f"CorePinnedStrategy started: {len(camera_ids)} cameras across {self._npu_cores} cores")
-
-    def stop(self) -> None:
-        self._running = False
-        for t in self._threads:
-            t.join(timeout=2)
-        self._threads.clear()
-        logger.info("CorePinnedStrategy stopped")
-
-    def _group_cameras(self, camera_ids: List[str], n_cores: int) -> List[List[str]]:
-        if n_cores <= 0 or not camera_ids:
-            return [camera_ids]
-        groups: List[List[str]] = [[] for _ in range(n_cores)]
-        for i, cam_id in enumerate(camera_ids):
-            groups[i % n_cores].append(cam_id)
-        return groups
-
-    def _worker_loop(self, detector: "MultiDetector", camera_ids: List[str], core_id: int) -> None:
-        logger.info(f"CorePinnedStrategy worker started for core {core_id} with cameras {camera_ids}")
-        while self._running:
-            has_work = False
-            for camera_id in camera_ids:
-                if not self._running:
-                    break
-                due_types = detector._get_due_types(camera_id, time.time())
-                if due_types:
-                    has_work = True
-                    try:
-                        detector._process_camera(camera_id, core_id)
-                    except Exception as e:
-                        logger.error(f"Worker error on {camera_id} core {core_id}: {e}")
-                else:
-                    # 该摄像头没有到期的检测，短暂休息避免空转
-                    time.sleep(0.02)
-            if not has_work:
-                # 本轮没有任何工作，多休息一会儿
-                time.sleep(0.1)
-            else:
-                # 有工作完成，至少休息 20ms 避免占满 CPU
-                time.sleep(0.02)
-
-
 class SerialStrategy(DetectionStrategy):
     """串行策略：单线程轮询所有摄像头（CPU-only 设备 fallback）"""
 
@@ -372,18 +304,16 @@ class SerialStrategy(DetectionStrategy):
                 time.sleep(0.02)
 
 
-def select_detection_strategy(strategy_setting: str, npu_cores: int) -> DetectionStrategy:
-    """根据全局设置与核心数选择调度策略。
+def select_detection_strategy(strategy_setting: str) -> DetectionStrategy:
+    """根据全局设置选择调度策略。
 
-    auto: 核心数 >= 2 用 CorePinnedStrategy，否则 SerialStrategy；
-    parallel / serial: 强制指定策略（1G 显存等受限设备可强制串行）。
+    RK3588 NPU 核心绑定策略（CorePinnedStrategy）已随硬件移除，当前统一使用
+    SerialStrategy（单线程轮询所有摄像头）。strategy_setting 仅保留以兼容历史配置。
     """
     setting = (strategy_setting or "auto").strip().lower()
-    if setting == "serial":
-        return SerialStrategy()
-    if setting == "parallel":
-        return CorePinnedStrategy()
-    return CorePinnedStrategy() if npu_cores >= 2 else SerialStrategy()
+    if setting not in ("auto", "serial", "parallel"):
+        logger.warning(f"Unknown detection_strategy {setting!r}, falling back to serial")
+    return SerialStrategy()
 
 
 # ----------------------------------------------------------------------
@@ -971,7 +901,7 @@ class MultiDetector:
         """动态更新摄像头检测配置（热更新）"""
         self.unregister_camera(camera_id)
         self.register_camera(camera_id, detection_types)
-        # 懒加载新类型模型（复用当前设备配置，不再硬编码 use_npu=False）
+        # 懒加载新类型模型（复用当前设备配置）
         enabled = [dtype for dtype, cfg in detection_types.items() if cfg.get("enabled")]
         self.safety_detector.ensure_models_loaded(enabled)
 

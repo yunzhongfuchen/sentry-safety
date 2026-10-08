@@ -112,8 +112,8 @@
                 <h3 style="margin-bottom: 16px;">上传模型</h3>
                 <div class="form-field"><label>模型名称（默认取文件名）</label><input v-model="uploadName" placeholder="如：漏液检测模型" /></div>
                 <div class="form-field">
-                    <label>选择文件 (.pt / .rknn)</label>
-                    <input type="file" accept=".pt,.rknn" @change="onUploadFileChange" />
+                    <label>选择文件 (.pt)</label>
+                    <input type="file" accept=".pt" @change="onUploadFileChange" />
                     <span class="hint">.pt 上传后自动解析类别清单，可能需要几秒钟</span>
                 </div>
                 <div style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px;">
@@ -128,8 +128,8 @@
             <div class="modal-box">
                 <h3 style="margin-bottom: 16px;">更换权重 — {{ replaceDialog.name }}</h3>
                 <div class="form-field">
-                    <label>选择新权重文件 (.pt / .rknn)</label>
-                    <input type="file" accept=".pt,.rknn" @change="onReplaceFileChange" />
+                    <label>选择新权重文件 (.pt)</label>
+                    <input type="file" accept=".pt" @change="onReplaceFileChange" />
                     <span class="hint">.pt 文件将重新解析类别清单；原模型文件会被替换</span>
                 </div>
                 <div style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px;">
@@ -139,7 +139,7 @@
             </div>
         </div>
 
-        <!-- 编辑弹窗（主要用于 .rknn 手填元数据） -->
+        <!-- 编辑弹窗（主要用于手填模型元数据） -->
         <div v-if="editDialog" class="modal-overlay" @click.self="editDialog = null">
             <div class="modal-box">
                 <h3 style="margin-bottom: 16px;">编辑模型 — {{ editDialog.name }}</h3>

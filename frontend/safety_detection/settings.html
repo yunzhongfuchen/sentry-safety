@@ -618,7 +618,7 @@
                             const st = await safeFetch('/detector/status');
                             if (!st.error) {
                                 loadedPaths = new Set(st.loaded_models || []);
-                                detectorInfo.value = { mode: st.mode || 'CPU', npu_cores: st.npu_cores || 0 };
+                                detectorInfo.value = { mode: st.mode || 'CPU' };
                             }
                         } catch (e) {}
                         models.value = (data.models || []).map(m => ({ ...m, loaded: loadedPaths.has(m.file) }));
@@ -1080,7 +1080,7 @@
                     try {
                         const data = await safeFetch('/system/mode');
                         const dev = (data.device || 'cpu').toUpperCase();
-                        systemMode.value = dev === 'NPU' && data.npu_cores > 0 ? `${dev} (${data.npu_cores}核)` : dev;
+                        systemMode.value = dev;
                     } catch (e) {}
                 }
 

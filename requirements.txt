@@ -1,5 +1,5 @@
-# Sentry RK3588 Python 依赖
-# 针对 aarch64 优化，避免不必要的重型依赖
+# Sentry Python 依赖
+# 避免不必要的重型依赖
 
 # Web 框架
 fastapi>=0.104.0
@@ -38,6 +38,4 @@ ultralytics>=8.0.0
 # 火山引擎 SDK (视频理解 API)
 volcengine-python-sdk[ark]>=1.0.0
 
-# RKNN Lite2 运行时 (需要手动安装对应 aarch64 wheel)
-# pip install rknn_toolkit_lite2-*-linux_aarch64.whl
 pytest>=7.0.0

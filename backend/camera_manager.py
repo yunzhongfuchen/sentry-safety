@@ -1,5 +1,5 @@
 """
-多摄像头管理模块 - 支持 RK3588 边缘端多路视频流管理
+多摄像头管理模块 - 多路视频流管理
 """
 
 import logging
@@ -54,9 +54,6 @@ class CameraConfig:
     detection_enabled: bool = True
     detection_types: Optional[dict] = None  # 各检测类型配置
     detection_roi: Optional[List[int]] = None  # [x, y, w, h] 检测区域
-    # NPU配置 (RK3588)
-    use_npu: bool = False
-    npu_core: int = 0  # 0-2, RK3588有3个NPU核心
 
 
 @dataclass
@@ -898,7 +895,5 @@ class CameraConfigLoader:
                 detection_enabled=item.get("detection_enabled", True),
                 detection_types=item.get("algorithms", item.get("detection_types")),
                 detection_roi=roi,
-                use_npu=item.get("use_npu", False),
-                npu_core=item.get("npu_core", 0),
             ))
         return configs

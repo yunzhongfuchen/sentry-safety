@@ -1,5 +1,5 @@
 #!/bin/bash
-# Sentry 启动脚本 (RK3588)
+# Sentry 启动脚本
 set -e
 
 # 定位项目目录
@@ -22,15 +22,6 @@ fi
 
 # 设置 Python 路径
 export PYTHONPATH="${SCRIPT_DIR}:${SCRIPT_DIR}/backend:${PYTHONPATH}"
-
-# 检查 RKNN 模型 (NPU 模式)
-if [[ "$DETECTION_DEVICE" == "npu" ]]; then
-    RKNN_PATH="${RKNN_MODEL:-models/yolov8n.rknn}"
-    if [[ ! -f "$RKNN_PATH" ]]; then
-        echo "[WARN] RKNN 模型不存在: $RKNN_PATH，回退到 CPU 模式"
-        export DETECTION_DEVICE=cpu
-    fi
-fi
 
 # 确保数据目录存在
 mkdir -p data/frames logs

@@ -2,7 +2,7 @@
 模型注册表 — 模型文件与元数据管理
 
 全局单例 `model_registry`，启动时从 config/models.json 加载。
-每个模型条目：name / file(.pt 或 .rknn) / post_process / class_names / file_size / uploaded_at
+每个模型条目：name / file(.pt) / post_process / class_names / file_size / uploaded_at
 """
 
 import json

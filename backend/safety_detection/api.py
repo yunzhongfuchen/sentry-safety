@@ -168,8 +168,8 @@ async def upload_model(dtype: str, file: UploadFile = File(...)):
     if type_def is None:
         return JSONResponse({"error": f"Unknown detection type: {dtype}"}, status_code=404)
     filename = file.filename or ""
-    if not filename.endswith((".pt", ".rknn")):
-        return JSONResponse({"error": "Only .pt and .rknn files are allowed"}, status_code=400)
+    if not filename.endswith((".pt",)):
+        return JSONResponse({"error": "Only .pt files are allowed"}, status_code=400)
     content = await file.read()
     path = model_registry.save_model_file(filename, content)
     # 复用同文件名的已有模型条目，否则新建
@@ -214,7 +214,6 @@ async def detector_status(request: Request):
         "loaded_models": safety_detector.loaded_models,
         "model_status": safety_detector.get_model_status(),
         "mode": getattr(safety_detector, "device", "cpu").upper(),
-        "npu_cores": getattr(safety_detector, "_npu_cores", 0),
     }
 
 
@@ -290,8 +289,8 @@ async def list_model_entries():
 async def upload_model_file(file: UploadFile = File(...), name: str = ""):
     """上传模型文件并创建条目，.pt 自动解析元数据"""
     filename = file.filename or ""
-    if not filename.endswith((".pt", ".rknn")):
-        return JSONResponse({"error": "Only .pt and .rknn files are allowed"}, status_code=400)
+    if not filename.endswith((".pt",)):
+        return JSONResponse({"error": "Only .pt files are allowed"}, status_code=400)
     content = await file.read()
     path = model_registry.save_model_file(filename, content)
     meta = parse_model_metadata(path)
@@ -310,7 +309,7 @@ async def upload_model_file(file: UploadFile = File(...), name: str = ""):
 
 @router.put("/models/{key}")
 async def update_model_entry(key: str, data: dict):
-    """更新模型名称/后处理/类别清单（.rknn 手填用）"""
+    """更新模型名称/后处理/类别清单（手填元数据用）"""
     if model_registry.get(key) is None:
         return JSONResponse({"error": f"Unknown model: {key}"}, status_code=404)
     updates = {k: v for k, v in data.items() if k in ("name", "post_process", "class_names")}
@@ -339,8 +338,8 @@ async def replace_model_file(key: str, file: UploadFile = File(...)):
     if model_registry.get(key) is None:
         return JSONResponse({"error": f"Unknown model: {key}"}, status_code=404)
     filename = file.filename or ""
-    if not filename.endswith((".pt", ".rknn")):
-        return JSONResponse({"error": "Only .pt and .rknn files are allowed"}, status_code=400)
+    if not filename.endswith((".pt",)):
+        return JSONResponse({"error": "Only .pt files are allowed"}, status_code=400)
     content = await file.read()
     try:
         model_registry.replace_model_file(key, filename, content)

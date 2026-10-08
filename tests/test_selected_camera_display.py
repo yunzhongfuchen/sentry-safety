@@ -13,7 +13,7 @@ def test_selected_camera_display_reader_session_uses_shared_frame():
     camera_manager = MagicMock()
     stream_server = MagicMock()
 
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     display._running = True
     display._active_session_id = 1
 
@@ -32,7 +32,7 @@ def test_selected_camera_display_reader_session_uses_shared_frame():
 def test_selected_camera_display_switch_clears_overlay_not_frame():
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
 
     old_frame = np.ones((8, 8, 3), dtype=np.uint8)
     display._latest_frame = old_frame
@@ -52,7 +52,7 @@ def test_selected_camera_display_switch_clears_overlay_not_frame():
 def test_selected_camera_display_clears_overlay_when_all_types_disabled():
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
 
     display._last_detection_results = {"fire": {"boxes": [[1, 1, 2, 2]]}}
     display._overlay_expires_at = 123.0
@@ -72,7 +72,7 @@ def test_display_loop_reuses_detection_results_on_latest_frame(mock_annotate):
     camera_manager._cameras = {"cam_01": state}
     stream_server = MagicMock()
 
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     raw = np.zeros((8, 8, 3), dtype=np.uint8)
     annotated = np.full((8, 8, 3), 255, dtype=np.uint8)
     detection_results = {"fire": {"boxes": [[1, 1, 2, 2]]}}
@@ -108,7 +108,7 @@ def test_display_loop_uses_raw_frame_when_no_detection_results(mock_annotate):
     camera_manager._cameras = {"cam_01": state}
     stream_server = MagicMock()
 
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     raw = np.zeros((8, 8, 3), dtype=np.uint8)
 
     display._selected_camera_id = "cam_01"
@@ -141,7 +141,7 @@ def test_selected_camera_display_uses_configurable_interval():
     camera_manager = MagicMock()
     stream_server = MagicMock()
     display = SelectedCameraDisplay(
-        camera_manager, stream_server, npu_cores=0, device="cpu", display_interval=0.5
+        camera_manager, stream_server, device="cpu", display_interval=0.5
     )
     assert display._display_interval == 0.5
 
@@ -149,7 +149,7 @@ def test_selected_camera_display_uses_configurable_interval():
 def test_set_display_config_updates_interval_and_types():
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
 
     display.set_display_config({"fire": True, "smoke": False}, 2.5)
     assert display._display_types == {"fire": True, "smoke": False}
@@ -169,7 +169,7 @@ def test_set_display_config_updates_interval_and_types():
 def test_set_display_config_interval_is_clamped():
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
 
     display.set_display_config(display_interval=0.05)
     assert display._display_interval == 0.1
@@ -183,7 +183,7 @@ def test_detect_loop_calls_safety_detector_and_updates_results(mock_detector):
     camera_manager = MagicMock()
     stream_server = MagicMock()
     display = SelectedCameraDisplay(
-        camera_manager, stream_server, npu_cores=0, device="cpu", display_interval=0.001
+        camera_manager, stream_server, device="cpu", display_interval=0.001
     )
 
     display._latest_frame = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -214,7 +214,7 @@ def test_detect_loop_skips_without_frame(mock_detector):
     camera_manager = MagicMock()
     stream_server = MagicMock()
     display = SelectedCameraDisplay(
-        camera_manager, stream_server, npu_cores=0, device="cpu", display_interval=0.001
+        camera_manager, stream_server, device="cpu", display_interval=0.001
     )
 
     display._latest_frame = None
@@ -237,7 +237,7 @@ def test_detect_loop_skips_when_no_types_enabled(mock_detector):
     camera_manager = MagicMock()
     stream_server = MagicMock()
     display = SelectedCameraDisplay(
-        camera_manager, stream_server, npu_cores=0, device="cpu", display_interval=0.001
+        camera_manager, stream_server, device="cpu", display_interval=0.001
     )
 
     display._latest_frame = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -259,7 +259,7 @@ def test_detect_loop_skips_when_safety_detector_unavailable():
     camera_manager = MagicMock()
     stream_server = MagicMock()
     display = SelectedCameraDisplay(
-        camera_manager, stream_server, npu_cores=0, device="cpu", display_interval=0.001
+        camera_manager, stream_server, device="cpu", display_interval=0.001
     )
 
     display._latest_frame = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -278,7 +278,7 @@ def test_detect_loop_skips_when_safety_detector_unavailable():
 def test_stale_session_frame_cannot_update_latest_frame():
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
 
     old_frame = np.zeros((8, 8, 3), dtype=np.uint8)
     stale_frame = np.ones((8, 8, 3), dtype=np.uint8)
@@ -294,7 +294,7 @@ def test_stale_session_frame_cannot_update_latest_frame():
 def test_active_session_frame_updates_latest_frame():
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
 
     frame = np.ones((8, 8, 3), dtype=np.uint8)
     display._active_session_id = 2
@@ -314,7 +314,7 @@ def test_display_loop_does_not_push_stale_session_frame(mock_annotate):
     camera_manager._cameras = {"cam_new": state}
     stream_server = MagicMock()
 
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     old_frame = np.zeros((8, 8, 3), dtype=np.uint8)
 
     display._selected_camera_id = "cam_new"
@@ -346,7 +346,7 @@ def test_reader_session_skips_when_camera_offline():
     """摄像头离线时 get_latest_frame 返回 None，reader 应持续等待而不崩溃。"""
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     display._running = True
     display._active_session_id = 1
 
@@ -372,7 +372,7 @@ def test_reader_session_exits_when_session_superseded():
     frame = np.ones((8, 8, 3), dtype=np.uint8)
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     display._running = True
     display._active_session_id = 1
 
@@ -394,7 +394,7 @@ def test_active_reader_session_clears_capture_after_read_failure():
     frame = np.ones((8, 8, 3), dtype=np.uint8)
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     display._running = True
     display._active_session_id = 2  # session 1 已过期
 
@@ -410,7 +410,7 @@ def test_active_reader_session_reconnects_after_read_failure():
     """摄像头恢复上线后，reader session 应拿到新帧并更新 _latest_frame。"""
     camera_manager = MagicMock()
     stream_server = MagicMock()
-    display = SelectedCameraDisplay(camera_manager, stream_server, npu_cores=0, device="cpu")
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
     display._running = True
     display._active_session_id = 1
 
@@ -441,7 +441,7 @@ def test_display_loop_draws_timestamp_only_when_enabled():
     camera_manager._cameras = {"cam_01": state}
     stream_server = MagicMock()
     display = SelectedCameraDisplay(
-        camera_manager, stream_server, npu_cores=0, device="cpu", draw_timestamp=True
+        camera_manager, stream_server, device="cpu", draw_timestamp=True
     )
     display._running = True
     display._selected_camera_id = "cam_01"

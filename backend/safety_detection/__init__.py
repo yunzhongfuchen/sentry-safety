@@ -4,11 +4,11 @@
 """
 
 from .detector_core import (
-    MultiDetector, CorePinnedStrategy, SerialStrategy, TypeSchedule,
+    MultiDetector, SerialStrategy, TypeSchedule,
     select_detection_strategy,
 )
 
 __all__ = [
-    "MultiDetector", "CorePinnedStrategy", "SerialStrategy", "TypeSchedule",
+    "MultiDetector", "SerialStrategy", "TypeSchedule",
     "select_detection_strategy",
 ]
