@@ -47,3 +47,47 @@ Windows 侧：`python -m pytest -q` → **535 passed**（4 个既存 FastAPI on_
 - 证据帧相对 worker 原始 JPEG 会**重编码（frame_quality）并叠加时间戳**，故与 worker 原始
   字节非逐字节相等；但 VLM 帧与证据帧同为这批重编码后的 bytes，二者逐字节一致——这正是
   「VLM 看到的图 = 落盘证据图」的验收点。
+
+---
+
+# 真机运行时验证（补充，2026-10-08 晚）
+
+上述结论此前只有「由构造保证 + 单元测试」的证据。本节记录**在 SE8 真机链路**上、
+VLM 真实被调用时的一次端到端比对。
+
+## 方法：本地回显 VLM
+新增 `tools/vlm_echo_server.py`（OpenAI 兼容 `/chat/completions`，百炼分支为流式 SSE），
+把收到的每张图按 content 顺序落盘到 `vlm_0001.jpg...`，并写 `echo_log.jsonl`。
+
+1. 主机侧只保留 `e2e-fire` 一路（备份并改写 `config/cameras.json`），
+   `config/algorithms.json` 打开 `fire.defaults.use_vlm = true`；
+2. 以 `BAILIAN_API_KEY=echo BAILIAN_ENDPOINT=http://127.0.0.1:8899/v1/chat/completions
+   BAILIAN_MODEL=echo` 重启主服务（`VideoUnderstander` 在构造时读 env，故需重启）；
+3. 等真实告警触发，再用 `tools/verify_vlm_frame_consistency.py` 把回显帧与
+   `data/frames/{record}_frame_XXX.jpg` 逐帧比对（灰度 MAE）。
+
+## 结果：PASS
+```text
+record     = e2e-fire_fire_1791464729594
+n_vlm      = 2      n_evidence = 2      expected_k = 2
+frame_000  MAE = 0.101   pass
+frame_001  MAE = 0.102   pass
+RESULT: PASS
+```
+- 主机日志同一条记录被 VLM 回填：`Record e2e-fire_fire_1791464729594 updated by VLM: level=vlm_alarm`；
+- 回显服务收到的**帧数**与证据帧数一致，且顺序对齐（MAE≈0.1 即 JPEG 重编码噪声）。
+
+## 多帧尾部子集（N>5）
+真机合成视频下 `fire` 打开 `consecutive_required=3`（序列=6 帧、VLM=5 帧）后无法稳定触发
+（静态过滤把常亮火点判为静止），因此该分支用确定性单测覆盖：
+新增 `tests/test_detector_core_detection_frames.py::test_vlm_review_receives_exact_tail_of_evidence_frames`
+——喂 3 轮 × 2 采样、内容各异的帧，断言：证据序列 6 帧、`vlm_queue` 收到 5 帧、
+第 i 帧与证据第 `6-5+i` 帧逐像素一致、且**不等于**证据首帧（排除头部子集）。
+
+`tools/verify_vlm_frame_consistency.py` 的比对逻辑另有 3 个单测
+（`tests/test_verify_vlm_frame_consistency.py`），含「错位取头部必须判 FAIL」的负对照。
+
+## 收尾
+- 验证后已还原现场：`use_vlm` 关闭、`consecutive_required` 回到 1、6 路相机全部启用、
+  回显服务与 `vlm_echo/` 清理，主服务按默认 env 重启（`active_cameras=6`）。
+- Windows 侧 `python -m pytest -q` → **597 passed**（4 个既存 FastAPI on_event 警告）。

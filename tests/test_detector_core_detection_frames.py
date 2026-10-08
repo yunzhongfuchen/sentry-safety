@@ -1,5 +1,7 @@
 import time
+import collections
 import numpy as np
+import cv2
 import pytest
 from unittest.mock import Mock
 from backend.safety_detection.detector_core import MultiDetector, TypeSchedule
@@ -232,6 +234,66 @@ def test_overlap_filter_passes_when_boxes_overlap():
     assert camera_manager.get_detection_frames.called
 
 
+def test_static_filter_catches_static_target_despite_box_jitter():
+    """静态过滤按本轮首个命中框对齐裁剪：内容静止但后续框抖动几像素时仍能拦截
+    （常亮指示灯场景：目标绝对位置不变，仅检测框位置波动）"""
+    camera_manager = Mock()
+    md = MultiDetector(camera_manager=camera_manager, safety_detector=None, vlm_queue=None, strategy=None)
+    md.register_camera("cam1", {
+        "fire": {
+            "enabled": True, "verification_frame_count": 2,
+            "consecutive_required": 1, "static_filter": True,
+            "static_diff_threshold": 0.02,
+        },
+    })
+    schedule = md._schedules["cam1"]["fire"]
+    assert schedule.static_filter is True
+
+    # 固定位置的高亮块（模拟常亮指示灯），两帧内容完全一致
+    frame = np.zeros((60, 80, 3), dtype=np.uint8)
+    frame[20:30, 30:40] = 255
+    hit1 = {"detected": True, "boxes": [[30, 20, 40, 30]], "scores": [0.9], "max_confidence": 0.9}
+    hit2 = {"detected": True, "boxes": [[33, 22, 43, 32]], "scores": [0.9], "max_confidence": 0.9}
+
+    md._handle_standard_detection("cam1", "fire", frame.copy(), hit1, schedule, now=0)
+    assert schedule.sampled_frame_count == 1
+    assert schedule.ref_box == [30, 20, 40, 30]
+
+    md._handle_standard_detection("cam1", "fire", frame.copy(), hit2, schedule, now=1)
+    # 静态过滤拦截：进度清零，不进入告警流程
+    assert schedule.consecutive_count == 0
+    assert schedule.sampling_active is False
+    assert schedule.ref_box is None
+    assert camera_manager.clear_detection_frames.called
+    assert not camera_manager.get_detection_frames.called
+
+
+def test_static_filter_passes_when_content_changes():
+    """基准框位置的内容真实变化（如火焰闪烁）时不拦截，正常进入告警流程"""
+    camera_manager = Mock()
+    camera_manager.get_detection_frames.return_value = []
+    md = MultiDetector(camera_manager=camera_manager, safety_detector=None, vlm_queue=None, strategy=None)
+    md.register_camera("cam1", {
+        "fire": {
+            "enabled": True, "verification_frame_count": 2,
+            "consecutive_required": 1, "static_filter": True,
+            "static_diff_threshold": 0.02,
+        },
+    })
+    schedule = md._schedules["cam1"]["fire"]
+
+    frame1 = np.zeros((60, 80, 3), dtype=np.uint8)
+    frame1[20:30, 30:40] = 255
+    frame2 = np.zeros((60, 80, 3), dtype=np.uint8)  # 基准框位置内容消失
+    hit = {"detected": True, "boxes": [[30, 20, 40, 30]], "scores": [0.9], "max_confidence": 0.9}
+
+    md._handle_standard_detection("cam1", "fire", frame1, hit.copy(), schedule, now=0)
+    md._handle_standard_detection("cam1", "fire", frame2, hit.copy(), schedule, now=1)
+
+    # 内容变化明显 → 不判静态，consecutive_required=1 已触发告警
+    assert camera_manager.get_detection_frames.called
+
+
 def test_check_overlap_filter_pure_function():
     """check_overlap_filter 纯函数：相邻帧最大 IoU 全部低于阈值时返回 True"""
     from backend.safety_detection.detector_core import check_overlap_filter, _boxes_iou
@@ -252,3 +314,71 @@ def test_check_overlap_filter_pure_function():
     # 多目标场景：只要存在任意一对框重叠即视为同一目标延续
     multi = [[[0, 0, 10, 10], [50, 50, 60, 60]], [[0, 0, 10, 10]]]
     assert check_overlap_filter(multi, 0.2) is False
+
+
+class FakeCameraManager:
+    """复刻真实 camera_manager 的 deque 证据帧语义（供 VLM 尾部子集断言使用）"""
+
+    def __init__(self):
+        self._frames = {}
+
+    def add_detection_frame(self, camera_id, dtype, timestamp, jpeg_bytes, maxlen):
+        key = (camera_id, dtype)
+        buf = self._frames.get(key)
+        if buf is None or buf.maxlen != maxlen:
+            buf = collections.deque(buf or [], maxlen=maxlen)
+            self._frames[key] = buf
+        buf.append((timestamp, jpeg_bytes))
+
+    def get_detection_frames(self, camera_id, dtype):
+        return list(self._frames.get((camera_id, dtype), []))
+
+    def clear_detection_frames(self, camera_id, dtype):
+        self._frames.get((camera_id, dtype), collections.deque()).clear()
+
+    def clear_all_detection_frames(self, camera_id):
+        self._frames.clear()
+
+
+def test_vlm_review_receives_exact_tail_of_evidence_frames():
+    """多轮采样：证据帧=全部 6 帧，VLM 复核帧=其尾部 5 帧，且逐像素与证据一致。"""
+    camera_manager = FakeCameraManager()
+    vlm_queue = Mock()
+    captured = []
+    md = MultiDetector(
+        camera_manager=camera_manager, safety_detector=None,
+        vlm_queue=vlm_queue, strategy=None,
+        trigger_callback=lambda cam, dt, frame, result: captured.append(result),
+    )
+    md.register_camera("cam1", {
+        "fire": {
+            "enabled": True, "verification_frame_count": 2,
+            "consecutive_required": 3, "use_vlm": True,
+            "static_filter": False, "overlap_filter": False,
+        },
+    })
+    schedule = md._schedules["cam1"]["fire"]
+    hit = {"detected": True, "boxes": [], "scores": [0.9], "max_confidence": 0.9}
+
+    for i in range(6):
+        frame = np.full((60, 80, 3), i * 20, dtype=np.uint8)
+        md._handle_standard_detection("cam1", "fire", frame, dict(hit), schedule, now=float(i))
+
+    assert len(captured) == 1
+    evidence = captured[0]["detection_frames"]
+    assert len(evidence) == 6
+
+    assert vlm_queue.submit.call_count == 1
+    task = vlm_queue.submit.call_args.kwargs["task"]
+    assert task["prompt_type"] == "fire_review"
+    vlm_frames = task["frames"]
+    assert len(vlm_frames) == 5  # MAX_VLM_REVIEW_FRAMES
+
+    def decode(jpg):
+        return cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+
+    # 尾对齐：VLM 第 i 帧 == 证据序列第 (6-5+i) 帧
+    for i in range(5):
+        assert np.array_equal(vlm_frames[i], decode(evidence[1 + i][1]))
+    # 不是头部子集：VLM 首帧与证据首帧不同
+    assert not np.array_equal(vlm_frames[0], decode(evidence[0][1]))
