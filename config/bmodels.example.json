@@ -1,5 +1,10 @@
 {
   "yolo11s_v4_std": {
-    "bm1684x": {"file": "yolo11s_v4_std_bm1684x_int8.bmodel", "quant": "int8", "input_size": [640, 640]}
+    "bm1684x": {
+      "file": "yolo11s_v5_std_f16.bmodel",
+      "quant": "f16",
+      "input_size": [640, 640],
+      "pixel_scale": 0.00392156862745098
+    }
   }
 }

@@ -112,7 +112,8 @@ class WorkerDetector:
                     runner = self.models.get(bmodel)
                     inp = preprocess(frame, runner.input_shapes[0], runner.input_dtypes[0],
                                      scale=runner.input_scales[0],
-                                     zero_point=runner.input_zero_points[0])
+                                     zero_point=runner.input_zero_points[0],
+                                     pixel_scale=float(model.get("pixel_scale", 1.0)))
                     outputs = runner.infer([inp])
                     boxes_by_bmodel[bmodel] = decode_yolo(
                         outputs, frame.shape[:2], conf_floor=float(model.get("conf_floor", 0.5)),

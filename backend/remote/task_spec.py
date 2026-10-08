@@ -48,6 +48,8 @@ def build_task_spec(camera_cfg: dict, chip: str = "bm1684x") -> Optional[dict]:
                 "bmodel": bm["file"],
                 "conf_floor": compute_conf_floor([dtype], m.get("model_path")),
                 "classes": _classes_for_model(td, key),
+                # 像素→模型输入域的缩放（tpu-mlir bmodel 内部不含归一化算子，见 worker/preprocess.py）
+                "pixel_scale": float(bm.get("pixel_scale", 1.0)),
             })
         # 类型级原子性：该类型任一模型未转换则不派发，避免只跑一半模型造成漏检
         if not convertible or not models:

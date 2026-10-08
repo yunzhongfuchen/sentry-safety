@@ -1,6 +1,11 @@
-"""bmodel 部署映射：model_key -> 芯片 -> {file, quant, input_size}
+"""bmodel 部署映射：model_key -> 芯片 -> {file, quant, input_size, pixel_scale}
 
 与 models.json（模型语义，UI 维护）分离，避免被模型管理 UI 重写覆盖。
+
+pixel_scale：把 0..255 像素映到 bmodel 输入域的系数。tpu-mlir 导出的 bmodel
+不含归一化算子（输入即归一化后的 f32），所以 /255 归一化的 YOLO 模型要写
+0.00392156862745098；默认 1.0 表示 bmodel 直接吃原始像素。给 worker 的 TaskSpec
+会带上该字段（见 task_spec.py）。
 """
 import json
 import logging
@@ -50,4 +55,5 @@ def resolve_bmodel(model_key: str, chip: str = "bm1684x") -> Optional[dict]:
     out = dict(entry)
     out.setdefault("quant", "int8")
     out.setdefault("input_size", [640, 640])
+    out.setdefault("pixel_scale", 1.0)
     return out

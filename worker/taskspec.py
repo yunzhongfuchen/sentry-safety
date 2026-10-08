@@ -42,6 +42,8 @@ def validate(spec) -> dict:
             _require(isinstance(conf, (int, float)) and 0 <= conf <= 1, f"{dtype}: conf_floor 越界")
             classes = m.get("classes", [])
             _require(isinstance(classes, list), f"{dtype}: classes 必须是数组")
+            ps = m.get("pixel_scale", 1.0)
+            _require(isinstance(ps, (int, float)) and ps > 0, f"{dtype}: pixel_scale 非法")
         pp = tdef.get("post_process", "yolo_box")
         _require(pp in _POST_PROCESSES, f"{dtype}: post_process 非法: {pp!r}")
     decode = spec.get("decode")

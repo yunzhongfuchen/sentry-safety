@@ -90,6 +90,37 @@ def test_preprocess_uint8_scale_one_is_raw_pixels():
     assert np.array_equal(out, np.transpose(host[0], (2, 0, 1))[None, ...])
 
 
+def test_preprocess_pixel_scale_255_matches_normalized_input():
+    """pixel_scale=1/255 + float32 应等于 ultralytics/tpu-mlir 期望的 0..1 输入。"""
+    frame = _frame()
+    out = pre.preprocess(frame, [1, 3, 64, 64], pre.BM_FLOAT32,
+                         pixel_scale=1.0 / 255.0)
+    host = SafetyDetector._preprocess(frame, (64, 64))
+    expected = np.transpose(host[0].astype(np.float32), (2, 0, 1))[None, ...] / 255.0
+    assert out.dtype == np.float32
+    # 乘 1/255 与除 255 在 float32 下最多差 1 ulp
+    assert np.allclose(out, expected, atol=1e-6, rtol=0)
+    assert 0.0 <= out.min() and out.max() <= 1.0
+
+
+def test_preprocess_default_pixel_scale_keeps_legacy_behaviour():
+    frame = _frame()
+    assert np.array_equal(
+        pre.preprocess(frame, [1, 3, 32, 32], pre.BM_FLOAT32),
+        pre.preprocess(frame, [1, 3, 32, 32], pre.BM_FLOAT32, pixel_scale=1.0),
+    )
+
+
+def test_preprocess_uint8_quant_with_pixel_scale():
+    """uint8 量化：pixel_scale 与 bmodel scale 相同 ⇒ 回到 0..255 原始像素域。"""
+    frame = _frame()
+    out = pre.preprocess(frame, [1, 3, 32, 32], pre.BM_UINT8,
+                         scale=1.0 / 255.0, pixel_scale=1.0 / 255.0)
+    host = SafetyDetector._preprocess(frame, (32, 32))
+    assert out.dtype == np.uint8
+    assert np.array_equal(out, np.transpose(host[0], (2, 0, 1))[None, ...])
+
+
 def test_preprocess_quant_paths_and_layouts():
     frame = _frame()
     u8 = pre.preprocess(frame, [1, 3, 32, 32], pre.BM_UINT8, scale=1.0 / 255.0)

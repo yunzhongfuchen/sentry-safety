@@ -70,3 +70,22 @@ def test_build_spec_all_models_converted(monkeypatch):
                         lambda key, chip="bm1684x": {"file": f"{key}.bmodel", "quant": "int8", "input_size": [640, 640]})
     spec = ts.build_task_spec(CAM)
     assert [m["model_key"] for m in spec["types"]["fire"]["models"]] == ["k1", "k2"]
+
+
+def test_build_spec_carries_pixel_scale(monkeypatch):
+    """tpu-mlir bmodel 不含归一化算子：/255 归一化的模型必须把 pixel_scale 带给 worker。"""
+    monkeypatch.setattr(ie.registry, "get", lambda dt: FIRE if dt == "fire" else None)
+    monkeypatch.setattr(ts, "resolve_bmodel",
+                        lambda key, chip="bm1684x": {"file": "m.bmodel", "quant": "fp16",
+                                                     "input_size": [640, 640],
+                                                     "pixel_scale": 1.0 / 255.0})
+    spec = ts.build_task_spec(CAM)
+    assert spec["types"]["fire"]["models"][0]["pixel_scale"] == 1.0 / 255.0
+
+
+def test_build_spec_pixel_scale_defaults_to_one(monkeypatch):
+    monkeypatch.setattr(ie.registry, "get", lambda dt: FIRE if dt == "fire" else None)
+    monkeypatch.setattr(ts, "resolve_bmodel",
+                        lambda key, chip="bm1684x": {"file": "m.bmodel"})
+    spec = ts.build_task_spec(CAM)
+    assert spec["types"]["fire"]["models"][0]["pixel_scale"] == 1.0
