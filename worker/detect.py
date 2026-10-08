@@ -1,0 +1,134 @@
+"""worker 检测执行：帧 + TaskSpec → raw boxes → 回传 payload。
+
+与主机契约（backend/remote/remote_detector._run_detect 只看 ack 是否成功、
+结果由 /api/worker/result 回传）：
+    payload = {
+      "request_id": str, "camera_id": str,
+      "types": {dtype: {"raw_by_model": {model_key: [box, ...]}}},
+      "frame_jpeg_b64": str,   # **实际推理的那一帧**
+      "frame_seq": int, "roi_applied": bool, "infer_ms": float,
+    }
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+from worker.postprocess import decode_yolo, group_raw_by_model
+from worker.preprocess import preprocess
+
+logger = logging.getLogger(__name__)
+
+
+class BModelCache:
+    """bmodel 路径 → BmrtRunner（懒加载、进程内复用、线程安全）。"""
+
+    def __init__(self, factory=None):
+        if factory is None:
+            from worker.bmrt_runner import BmrtRunner
+            factory = BmrtRunner
+        self._factory = factory
+        self._runners: Dict[str, object] = {}
+        self._lock = threading.Lock()
+
+    def get(self, bmodel_path: str):
+        with self._lock:
+            runner = self._runners.get(bmodel_path)
+            if runner is None:
+                runner = self._factory(bmodel_path)
+                self._runners[bmodel_path] = runner
+                logger.info("bmodel 已加载: %s net=%s", bmodel_path, getattr(runner, "net_name", "?"))
+            return runner
+
+    def loaded(self) -> List[str]:
+        with self._lock:
+            return sorted(self._runners)
+
+    def close_all(self) -> None:
+        with self._lock:
+            runners, self._runners = list(self._runners.values()), {}
+        for r in runners:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+
+class WorkerDetector:
+    """把 TaskSpec 描述的类型跑成 raw boxes。"""
+
+    def __init__(self, model_cache: Optional[BModelCache] = None,
+                 jpeg_quality: int = 85, encode_jpeg=True):
+        self.models = model_cache if model_cache is not None else BModelCache()
+        self.jpeg_quality = int(jpeg_quality)
+        self.encode_jpeg = bool(encode_jpeg)
+
+    # -- 工具 -----------------------------------------------------------
+    @staticmethod
+    def _input_size(runner) -> int:
+        shape = runner.input_shapes[0]
+        if len(shape) == 4:
+            return int(shape[3])
+        if len(shape) == 3:
+            return int(shape[1])
+        raise ValueError(f"无法从输入形状推断尺寸: {shape}")
+
+    def _encode(self, frame: np.ndarray) -> Optional[str]:
+        if not self.encode_jpeg:
+            return None
+        import base64
+        import cv2
+        ok, buf = cv2.imencode(".jpg", frame,
+                               [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
+        if not ok:
+            raise RuntimeError("JPEG 编码失败")
+        return base64.b64encode(buf.tobytes()).decode("ascii")
+
+    # -- 主流程 ---------------------------------------------------------
+    def run(self, camera_id: str, spec: dict, dtypes: Sequence[str],
+            frame: np.ndarray, frame_seq: int = 0, request_id: str = "") -> dict:
+        """对给定帧执行请求的类型；返回回传 payload。"""
+        if frame is None or getattr(frame, "size", 0) == 0:
+            raise ValueError("空帧，无法检测")
+        spec_types = spec.get("types") or {}
+        requested = [d for d in dtypes if d in spec_types]
+        missing = [d for d in dtypes if d not in spec_types]
+        if missing:
+            # 与主机 §13.1-4 的相机级原子性呼应：未下发的类型绝不猜，记 warning 并跳过
+            logger.warning("相机 %s 请求了未下发类型 %s，已跳过", camera_id, missing)
+
+        now = time.perf_counter()
+        boxes_by_bmodel: Dict[str, List[dict]] = {}
+        types_out: Dict[str, dict] = {}
+        for dtype in requested:
+            raw_by_model = {}
+            for model in spec_types[dtype].get("models", []):
+                bmodel = model["bmodel"]
+                if bmodel not in boxes_by_bmodel:      # 同一帧同一模型只推理一次
+                    runner = self.models.get(bmodel)
+                    inp = preprocess(frame, runner.input_shapes[0], runner.input_dtypes[0],
+                                     scale=runner.input_scales[0],
+                                     zero_point=runner.input_zero_points[0])
+                    outputs = runner.infer([inp])
+                    boxes_by_bmodel[bmodel] = decode_yolo(
+                        outputs, frame.shape[:2], conf_floor=float(model.get("conf_floor", 0.5)),
+                        input_size=self._input_size(runner))
+                raw_by_model[model["model_key"]] = list(boxes_by_bmodel[bmodel])
+            types_out[dtype] = {"raw_by_model": group_raw_by_model(raw_by_model)}
+
+        infer_ms = (time.perf_counter() - now) * 1000.0
+        payload = {
+            "request_id": request_id,
+            "camera_id": camera_id,
+            "types": types_out,
+            "frame_jpeg_b64": self._encode(frame),
+            "frame_seq": int(frame_seq),
+            "roi_applied": False,
+            "infer_ms": round(infer_ms, 2),
+        }
+        logger.info("检测完成 cam=%s types=%s infer=%.1fms", camera_id, requested, infer_ms)
+        return payload
