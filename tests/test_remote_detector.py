@@ -217,3 +217,61 @@ def test_on_error_resets_progress(wired, monkeypatch):
     assert calls == [("cam1", "fire")]
     assert not det.is_busy("cam1", "fire")
     assert triggers == []
+
+
+class _StubVLMQueue:
+    def __init__(self):
+        self.tasks = []
+
+    def submit(self, task):
+        self.tasks.append(task)
+
+
+def test_vlm_multiframe_sequence_matches_evidence_frames(monkeypatch):
+    """多帧检测：VLM 收到的是整段证据序列（多帧），且与落盘证据帧逐字节同源。
+
+    对应 spec §1.4「帧回传」与 §13 澄清：worker 每次 detect 只回传
+    「实际推理的那一帧」，主机按检测轮把多帧累积成检测序列；VLM 取该序列最后
+    MAX_VLM_REVIEW_FRAMES 帧，与证据帧是同一批 bytes（非单帧、非缓存中的其它帧）。
+    """
+    monkeypatch.setattr(detector_core, "registry", _Reg())
+    cam = _StubCamMgr()
+    vlm = _StubVLMQueue()
+    captured = []
+    md = MultiDetector(cam, safety_detector=None, vlm_queue=vlm, strategy=_StubStrategy(),
+                       trigger_callback=lambda c, d, f, r: captured.append((f, r)))
+    md.register_camera("cam1", {"fire": {"enabled": True, "verification_frame_count": 1,
+                                         "consecutive_required": 3, "use_vlm": True}})
+    det = RemoteDetector(md, _StubManager(), _StubDetector())
+    worker_frames = [_img_b64(fill) for fill in (10, 80, 200)]
+
+    for b in worker_frames:
+        rid = det.register_pending("cam1", ["fire"])
+        det.on_worker_result(_result_payload(rid, b))
+
+    assert len(captured) == 1
+    evidence = captured[0][1]["detection_frames"]
+    assert len(evidence) == 3, "证据序列应累积三次检测轮的实际推理帧"
+
+    def _dec(jpg_bytes):
+        return cv2.imdecode(np.frombuffer(jpg_bytes, np.uint8), cv2.IMREAD_COLOR)
+
+    evidence_frames = [_dec(jpg) for _, jpg in evidence]
+
+    # VLM 拿到的是同一段序列（多帧），而不是单帧
+    assert len(vlm.tasks) == 1
+    vlm_frames = vlm.tasks[0]["frames"]
+    assert len(vlm_frames) == 3
+
+    # VLM 帧与证据帧必须是同一批 bytes -> 逐像素完全一致
+    for vf, ef in zip(vlm_frames, evidence_frames):
+        assert np.array_equal(vf, ef)
+
+    # 证据/VLM 帧确由 worker 实际回传帧派生（背景色最接近对应帧，顺序一致）；
+    # 允许主机叠加时间戳与有损重编码带来的差异，故按最近色匹配而非精确阈值
+    fills = (10, 80, 200)
+    for ef, fill in zip(evidence_frames, fills):
+        center = int(ef[16, 16, 0])
+        nearest = min(fills, key=lambda f: abs(center - f))
+        assert nearest == fill
+

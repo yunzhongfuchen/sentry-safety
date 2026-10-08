@@ -394,6 +394,16 @@ worker 的一切检测行为来自主机下发的 `TaskSpec`，worker 代码不�
 - 回退方案：若 BM1684X pose 不一致或不可行，**sleep 改由主机 CPU 跑**（ultralytics pose 在 x86 上跑；sleep 路数少、默认 `interval=30s`，负载可忽略），**复用现有本地路径、零新代码**。
 - **相机级 + 类型级原子性（remote 路由）**：某相机仅当**所有** `enabled` 检测类型的**全部**模型都已转换 bmodel 时才整机走 remote；只要有一个 enabled 类型缺 bmodel（如阶段一的 `sleep`/pose），或某类型的多个模型里有一个缺 bmodel（如 relation 类型的 left/right 两个模型），**整机保留主机本地路径**并记录告警——绝不下发只跑一半模型的类型，以免被判为无目标而漏检。这样未转换类型既不会被静默丢弃，也不会与已转换类型（如 `fire`）打包进同一请求而拖垮它；阶段一 fire+sleep 混合相机因此整机走本地，直到阶段二 pose 转换完成，§13.1-4 的 sleep CPU 回退也正通过该机制在混合相机上自然生效。实现见 `backend/remote/remote_manager.py` `start()` 与 `backend/remote/task_spec.py` `build_task_spec()`。
 
+**5. 帧契约与「检测序列」语义（VLM 帧 = 证据帧）。**
+
+澄清 §1.4「帧回传」一行的落地语义，避免「worker 只回一帧」被误读为 VLM 只拿单帧：
+
+- worker 每次 `/detect` 只回传**它实际推理的那一帧**：`worker/detect.py` 用**同一个 `frame` 数组**做 `preprocess`+`infer` 与 JPEG 编码（不裁剪、不缩放），以 `frame_jpeg_b64` 回传。
+- 主机把同一类型**连续多轮**的实际推理帧累积成**检测序列**（`camera_manager.detection_frames`，`maxlen = verification_frame_count x consecutive_required`，元素为 `(timestamp, jpeg_bytes)`）。
+- 触发告警时 `result["detection_frames"]` 即该序列；**VLM 取 `seq[-MAX_VLM_REVIEW_FRAMES:]`（默认最后 5 帧）**——多帧检测下 VLM 得到的是**多帧序列**而非单帧；落盘证据帧（`frame_00X.jpg`）与 VLM 帧是**同一批 bytes**，逐字节一致。
+- `snapshot` 为触发轮次那一帧的标注图，与序列同源。
+- 本地路径与 remote 路径共用 `_handle_standard_detection`，故 Windows 本地与 SE8 remote 语义完全一致。回归由 `tests/test_remote_detector.py::test_vlm_multiframe_sequence_matches_evidence_frames` 固定。
+
 ### 13.2 剩余风险
 
 - 约 90 路解码并发在 3 个 BM1684X 上的实际上限，需在真机压测确认。
