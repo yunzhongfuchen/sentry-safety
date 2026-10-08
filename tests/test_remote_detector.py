@@ -243,7 +243,15 @@ def test_vlm_multiframe_sequence_matches_evidence_frames(monkeypatch):
     md.register_camera("cam1", {"fire": {"enabled": True, "verification_frame_count": 1,
                                          "consecutive_required": 3, "use_vlm": True}})
     det = RemoteDetector(md, _StubManager(), _StubDetector())
-    worker_frames = [_img_b64(fill) for fill in (10, 80, 200)]
+
+    def _big(fill):
+        img = np.full((256, 256, 3), fill, dtype=np.uint8)
+        ok, buf = cv2.imencode(".jpg", img)
+        assert ok
+        return base64.b64encode(buf.tobytes()).decode("utf-8")
+
+    fills = (10, 80, 200)
+    worker_frames = [_big(f) for f in fills]
 
     for b in worker_frames:
         rid = det.register_pending("cam1", ["fire"])
@@ -267,11 +275,10 @@ def test_vlm_multiframe_sequence_matches_evidence_frames(monkeypatch):
     for vf, ef in zip(vlm_frames, evidence_frames):
         assert np.array_equal(vf, ef)
 
-    # 证据/VLM 帧确由 worker 实际回传帧派生（背景色最接近对应帧，顺序一致）；
-    # 允许主机叠加时间戳与有损重编码带来的差异，故按最近色匹配而非精确阈值
-    fills = (10, 80, 200)
+    # 证据/VLM 帧确由 worker 实际回传帧派生（整帧均值最接近对应帧，顺序一致）；
+    # 允许主机叠加时间戳与有损重编码带来的差异，故按最近值匹配而非精确阈值
     for ef, fill in zip(evidence_frames, fills):
-        center = int(ef[16, 16, 0])
-        nearest = min(fills, key=lambda f: abs(center - f))
+        mean_v = float(ef.mean())
+        nearest = min(fills, key=lambda f: abs(mean_v - f))
         assert nearest == fill
 
