@@ -6,6 +6,10 @@
   本模块在加载时用 ctypes.sizeof 自检，布局不符即报错（宁可失败也不要静默读错内存）；
 - 推理走官方安全路径：bmrt_tensor() 申请输入/输出 device mem → bm_memcpy_s2d → bmrt_launch_tensor_ex
   → bm_memcpy_d2s。不用 bmrt_launch_data 的输出地址（实测其返回值不能直接构造 bm_device_mem_t）。
+- **bmrt_tensor() 的 device mem 必须复用或 bm_free_device 归还**：它每次都新申请一段设备内存，
+   若像早期实现那样每次 infer 重新申请、事后不释放，设备内存会随推理次数线性泄漏，最终
+   `bmrt_tensor(in 0) 失败` / `bm_alloc_gmem failed`，整个 worker 无法推理（现场：node1 约 1.5h 后 100% 失败）。
+   本模块按 (dtype, shape) 缓存并复用 tensor，close() 时统一 bm_free_device。
 - **bmrt_launch_tensor_ex 是异步的**（头文件原文：CPU program will not be blocked，
   bm_thread_sync should be called to make sure inference finished）。实测不 sync 时
   d2s 会读到未写完的输出（同一帧同一输入重复跑会时对时错）→ 每次 launch 后必须 bm_thread_sync。
@@ -219,6 +223,8 @@ def _load_libs() -> Tuple[ctypes.CDLL, ctypes.CDLL]:
         bmlib.bm_memcpy_d2s.restype = ctypes.c_int
         bmlib.bm_thread_sync.argtypes = [ctypes.c_void_p]
         bmlib.bm_thread_sync.restype = ctypes.c_int
+        bmlib.bm_free_device.argtypes = [ctypes.c_void_p, BmDeviceMem]
+        bmlib.bm_free_device.restype = ctypes.c_int
 
         _libs = (bmrt, bmlib)
         logger.info("libbmrt 已加载: %s / %s", bmrt._name, bmlib._name)
@@ -241,6 +247,8 @@ class BmrtRunner:
         self.bmodel_path = str(bmodel_path)
         self._lock = threading.Lock()
         self._closed = False
+        # (role, dtype, shape) -> BmTensor：复用设备内存，避免每次推理重复申请导致泄漏
+        self._tensor_cache: Dict[Tuple[str, int, Tuple[int, ...]], BmTensor] = {}
         self.bmrt, self.bmlib = _load_libs()
 
         handle = ctypes.c_void_p()
@@ -303,6 +311,29 @@ class BmrtRunner:
         bm_shape = BmShape.from_dims(shape)
         return int(self.bmrt.bmrt_shape_count(ctypes.byref(bm_shape))) * int(self.bmrt.bmrt_data_type_size(dtype))
 
+    def _acquire_tensor(self, role: str, dtype: int, shape: Sequence[int]) -> BmTensor:
+        """取（必要时创建）某个输入/输出的 device tensor。
+
+        bmrt_tensor() 每次调用都会新申请设备内存，因此必须缓存复用；否则每次推理都泄漏
+        一段输入/输出内存，跑一段时间后设备内存耗尽、所有推理失败。
+
+        key 里带 role：输入与输出即使 dtype+shape 完全相同也**不能共用**同一段设备内存，
+        否则输入会被推理结果覆盖（结果错乱且难排查）。
+        """
+        key = (role, int(dtype), tuple(int(d) for d in shape))
+        tensor = self._tensor_cache.get(key)
+        if tensor is not None:
+            return tensor
+        tensor = BmTensor()
+        if not self.bmrt.bmrt_tensor(ctypes.byref(tensor), self._p_bmrt, key[1],
+                                     BmShape.from_dims(key[2])):
+            raise BmrtUnavailable(
+                f"bmrt_tensor 失败: {role} dtype={self.dtype_name(key[1])} shape={list(key[2])}"
+            )
+        # 必须持有 Python 引用：ctypes 结构被回收后 device_mem 句柄即失联
+        self._tensor_cache[key] = tensor
+        return tensor
+
     # -- 推理 -----------------------------------------------------------
     def infer(self, inputs: Sequence[np.ndarray]) -> List[np.ndarray]:
         """inputs 顺序与 bmodel 输入一致；返回按 output 顺序的 numpy 数组。"""
@@ -312,8 +343,6 @@ class BmrtRunner:
         if len(inputs) != info.input_num:
             raise ValueError(f"输入个数不符: 期望 {info.input_num}, 实际 {len(inputs)}")
         with self._lock:
-            in_tensors = (BmTensor * info.input_num)()
-            out_tensors = (BmTensor * info.output_num)()
             for i, arr in enumerate(inputs):
                 shape = self.input_shapes[i]
                 expect = _NP_DTYPE.get(self.input_dtypes[i])
@@ -321,16 +350,19 @@ class BmrtRunner:
                     arr = arr.astype(expect, copy=False)
                 if list(arr.shape) != list(shape):
                     raise ValueError(f"输入 {i} 形状不符: 期望 {shape}, 实际 {list(arr.shape)}")
-                if not self.bmrt.bmrt_tensor(ctypes.byref(in_tensors[i]), self._p_bmrt,
-                                             self.input_dtypes[i], BmShape.from_dims(shape)):
-                    raise BmrtUnavailable(f"bmrt_tensor(in {i}) 失败")
+                tensor = self._acquire_tensor("in", self.input_dtypes[i], shape)
                 src = arr.ctypes.data_as(ctypes.c_void_p)
-                if self.bmlib.bm_memcpy_s2d(self._handle, in_tensors[i].device_mem, src) != 0:
+                if self.bmlib.bm_memcpy_s2d(self._handle, tensor.device_mem, src) != 0:
                     raise BmrtUnavailable(f"bm_memcpy_s2d(in {i}) 失败")
-            for i in range(info.output_num):
-                if not self.bmrt.bmrt_tensor(ctypes.byref(out_tensors[i]), self._p_bmrt,
-                                             self.output_dtypes[i], BmShape.from_dims(self.output_shapes[i])):
-                    raise BmrtUnavailable(f"bmrt_tensor(out {i}) 失败")
+            # launch_* 需要连续的 tensor 数组；按值拷贝结构体是安全的（device_mem 句柄不变）
+            in_tensors = (BmTensor * info.input_num)(
+                *[self._acquire_tensor("in", self.input_dtypes[i], self.input_shapes[i])
+                  for i in range(info.input_num)]
+            )
+            out_tensors = (BmTensor * info.output_num)(
+                *[self._acquire_tensor("out", self.output_dtypes[i], self.output_shapes[i])
+                  for i in range(info.output_num)]
+            )
             ok = self.bmrt.bmrt_launch_tensor_ex(
                 self._p_bmrt, self.net_name.encode("utf-8"),
                 in_tensors, info.input_num, out_tensors, info.output_num, True, False)
@@ -356,6 +388,14 @@ class BmrtRunner:
             return
         self._closed = True
         try:
+            # 先归还本 runner 申请的 device tensor（每个 key 只申请过一次），再销毁 bmrt
+            if getattr(self, "_handle", None):
+                for tensor in getattr(self, "_tensor_cache", {}).values():
+                    try:
+                        self.bmlib.bm_free_device(self._handle, tensor.device_mem)
+                    except Exception:  # pragma: no cover - 释放失败不应阻断退出
+                        logger.debug("bm_free_device 失败（忽略）", exc_info=True)
+            self._tensor_cache = {}
             if getattr(self, "_p_bmrt", None):
                 self.bmrt.bmrt_destroy(self._p_bmrt)
                 self._p_bmrt = None
