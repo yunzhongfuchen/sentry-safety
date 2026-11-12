@@ -97,6 +97,10 @@ app.include_router(integrations_router)
 from backend.remote.remote_api import router as remote_router, ResultSink
 app.include_router(remote_router)
 
+# N460H（鲲云）加速卡检测结果接收端（SoC 侧 POST 到 /api/corerain/detections）
+from backend.corerain.receiver import router as corerain_router
+app.include_router(corerain_router)
+
 # ── 全局组件 ──
 camera_manager: Optional[CameraManager] = None
 safety_detector: Optional[SafetyDetector] = None
@@ -490,6 +494,17 @@ def init_components():
             log_message("Remote workers disabled")
     except Exception as e:
         log_message(f"Remote init failed: {e}", "error")
+
+    # 7.4 N460H（鲲云）加速卡接入：由卡侧出检测结果，本地只做规则判定/告警
+    #     启用条件：环境变量 CORERAIN_STREAMS="camera_id=stream_id,..."
+    try:
+        from backend.corerain.bridge import maybe_start as _corerain_maybe_start
+        corerain_bridge = _corerain_maybe_start(
+            camera_manager, multi_detector, safety_detector, log=log_message)
+        if corerain_bridge is not None:
+            app.state.corerain_bridge = corerain_bridge
+    except Exception as e:
+        log_message(f"Corerain bridge init failed: {e}", "error")
 
     # 7.5 初始化 GPU 动态调度器（可选，仅 GPU 模式）
     gpu_scheduler = None

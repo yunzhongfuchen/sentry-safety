@@ -229,7 +229,119 @@ https://rbbsp.oss-cn-shenzhen.aliyuncs.com/demos/rbdemos_460h-1.0.0.tar.gz      
 
 注意：RBCC 与 PyTorch 依赖冲突，**编译脚本里不能 `import torch`**（ONNX 要先导出好）。
 
-## 9. 参考资料
+## 9. 端到端跑通记录（2026-11-12 收尾）
+
+### 9.1 结论
+
+软件已在 N460H 机器上跑通整条链路：
+
+```
+卡上 soc_stream_service：1080p25 硬件解码 → NPU 推理（~8ms/帧）→ 后处理 → JSON POST
+        ↓  http://192.168.99.101:8111/api/corerain/detections
+后端 backend/corerain/receiver.py（纯缓存，不推理）
+        ↓
+backend/corerain/bridge.py（0.5s 一次：取框 + 取本机最新帧 → 还原 registry raw 格式）
+        ↓
+SafetyDetector.judge() → MultiDetector._handle_standard_detection()
+        ↓
+告警落库 data/records.json + 证据帧 data/frames/*.jpg + Web(/monitor) 展示
+```
+
+实测：`dec_fps=25.2 / inf_fps=25.3 / det_fps=25.0`，`/api/corerain/stats` 每秒约 25 次
+回传，告警正常触发（vest / helmet / smoke），已确认证据帧上的框位置准确。
+
+### 9.2 必须避开的坑：RBO 输入必须是 uint8 NHWC
+
+官方示例 `soc_side` 的预处理是写死的：
+
+```
+NV12 → libyuv::NV12Scale（拉伸，非 letterbox）→ NV12ToRAW（RGB888）
+     → 按 640*640*3 = 1228800 字节直接 D2D 拷进模型输入显存
+```
+
+即**假定 RBO 的输入是 uint8 / NHWC / 640x640x3**。而 `rbcc gen` 直接编 ultralytics
+导出的 ONNX（输入 [1,3,640,640] float32）时，产出的 RBO 输入仍是 float32
+（`SOC_DEBUG_LOG=1` 打印：`shape=[1,640,640,3] type=11 bytes=4915200`）。
+于是模型只拿到 1/4 有效数据 + 3/4 残留，表现为：
+
+- 动态视频：每帧只输出 1 个 ~0.4 分、位置几乎固定的框（20k 帧统计：中位置=0.436，
+  框尺寸中位数 0.065x0.102，完全不随画面变化）；
+- 静态画面：一个框都没有；
+- 官方 COCO 模型 `yolov11s.rbo` 同场也 0 框（对比实验，说明不是我们模型的问题）。
+
+**解决**：在 ONNX 头部插入 `Cast(u8→f32) → Mul(1/255) → Transpose(NHWC→NCHW)`，
+把输入改成 uint8 NHWC 再编（脚本 `backend/corerain/tools/onnx_to_u8.py` +
+`tools/rbcc_build.sh`，标定集同时转成 uint8 0~255）。重编后：
+
+```
+SOC_DEBUG_LOG=1 → detector input[0] shape=[1,640,640,3] type=6 bytes=1228800   # u8
+yolov11-joint9 → candidates=28 detections=3
+回传：no_vest 0.738 / no_vest 0.652 / helmet 0.388（与 .pt 参考 0.768/0.703/0.647 同量级）
+```
+
+对照官方自带 RBO 可以确认这个约定：`yolov5s6_end2end.rbo` 的输入是
+`[1,1080,1920,3] type=6 bytes=6220800`（u8，全分辨率，缩放/NMS 都在模型内部）。
+
+### 9.3 验证「坐标对不对」的办法
+
+文件源时卡侧自己解码视频、后端也自己解码同一文件，两边时间轴会漂，画出的框会
+「跑到墙上」——这不是坐标转换的问题。验证时要造**静态帧**：把同一张图編成短视频
+同时喂两侧，这样任意时刻两侧看到的都是同一帧。用该办法确认过两例：
+
+- 展厅场景：`vest 0.74` 正好套在黑衣人身上、`vest 0.65` 套在浅紫衣服的人身上
+  （两人都没穿反光背心，判定正确）；
+- 焚烧场景：`smoke 0.50` 精确罩住香柱冒出的烟柱。
+
+接入真实 RTSP 摄像头后两侧看同一直播流，不存在这个问题。
+
+### 9.4 卡侧运维注意
+
+- **不要留多个 `soc_stream_service` 实例**：旧实例（host 断开后）不会自己退出，
+  会一直占着 engine，新流虽然 `done_fps` 正常但后处理出不了框，且日志里会出现
+  `unknown stream_id=...`。用带 `flock` 的 `soc_run.sh` 做单实例看门狗，
+  重启前先按 `/proc/<pid>/cmdline` 精确匹配清干净（进程名会被截断成 15 字符，
+  `pgrep -x` 不可靠）。
+- 回传开关：`DET_POST_URL`（不设置则完全等同官方行为）。
+- 排障开关：`SOC_DEBUG_LOG=1`，会打印模型 IO 的 shape/dtype/bytes 和
+  每 30 帧的 `candidates/detections/top1`，定界「预处理→模型→后处理」哪一段出问题。
+- RBO 文件名必须与 `REGISTER_YOLO_POST("yolov11s_joint9.rbo", ...)` 的注册键一致，
+  否则后处理静默不启用（有帧率、无框、无报错）。
+
+### 9.5 后端接入方式（老代码零改动）
+
+```
+CORERAIN_STREAMS="cam_test=1_*"   # 相机 -> 卡侧 stream_id 前缀（末段随机，用 * 通配）
+CORERAIN_INTERVAL=0.5             # 桥接注入节奏
+```
+
+启动后 `MultiDetector.mark_externally_managed()` 会让本地推理让位；规则引擎、VLM
+复核、告警落库、冷却去重全部复用原逻辑。另加两个调试接口：
+`GET /api/corerain/stats`（回传 + 注入两侧统计）、`GET /api/corerain/latest`
+（某一路最新一帧的原始归一化框）。
+
+### 9.6 卡侧源码改动清单（在官方 `rbdemos_460h-1.0.0` 上）
+
+四处改动，全部向后兼容（不设环境变量时行为与官方一致）：
+
+1. `soc_side/src/det_report.hpp`（新增，见 `backend/corerain/soc_patch/`）：
+   `DET_POST_URL` 存在时启用，推理线程只入队，后台线程 `httplib` POST。
+2. `soc_side/src/yolo_postprocess/yolov11_joint9_postprocess.hpp`（新增，同目录）：
+   9 类后处理，注册键 `yolov11s_joint9.rbo`。
+3. `soc_side/src/stream_service.hpp`：`#include "det_report.hpp"`；推理完成回调里
+   （`locked->onDetectFrame()` 之后）补
+   `DetReporter::instance().push(stream_id, locked->total_frames, boxes)` 和一次性
+   `enableFromEnv()`；注意 lambda 捕获列表要加 `stream_id`。
+4. `soc_side/src/yolo_infer.hpp`：包含新的 9 类后处理头；`main.cc`：
+   `SOC_DEBUG_LOG=1` 时打开 `DebugLogControl`。
+
+编译（宿主机 `rbaidev` 容器，容器需把工程目录挂到 `/w`）：
+
+```
+docker exec rbaidev bash -lc 'cd /w && ./build.sh'
+# 产物 bin/soc_stream_service（aarch64）→ scp 到卡 /opt/soc_stream_service/
+```
+
+## 10. 参考资料
 
 
 - 本地 SDK 文档：`/opt/rb/rbstreamer-host-1.0.0/doc/*.md`（API 列表、开发指南、配置文件指导手册、错误码）
