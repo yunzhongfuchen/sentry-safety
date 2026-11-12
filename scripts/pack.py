@@ -6,11 +6,13 @@
 import zipfile
 import os
 import sys
+import datetime
 
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # sentry-safety/
 output_dir = os.path.dirname(project_root)                                   # D:/project/
-output_name = "sentry-safety-20260901.zip"
+today_str = datetime.date.today().strftime("%Y%m%d")
+output_name = f"sentry-safety-{today_str}.zip"
 output_path = os.path.join(output_dir, output_name)
 
 # 顶级目录完全排除

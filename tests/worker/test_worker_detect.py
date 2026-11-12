@@ -78,6 +78,24 @@ def test_run_skips_types_not_pushed_by_host():
     assert set(payload["types"]) == {"fire"}      # sleep 未下发 → 跳过而不是失败
 
 
+def test_run_executes_preview_types_for_monitor_overlay():
+    """preview_types 里的类型（未启用但已转换）在监控页请求时照常推理，不入告警 types。"""
+    spec = _spec(dtypes=("fire",))
+    spec["preview_types"] = {
+        "sleep": {"post_process": "yolo_relation",
+                  "models": [{"model_key": "yolo11s_joint", "bmodel": "fire_smoke.bmodel",
+                              "conf_floor": 0.5, "classes": [0]}]},
+    }
+    cache = BModelCache(factory=FakeRunner)
+    det = WorkerDetector(model_cache=cache)
+    frame = np.zeros((64, 64, 3), np.uint8)
+    payload = det.run("cam1", spec, ["fire", "sleep"], frame, request_id="r")
+    assert set(payload["types"]) == {"fire", "sleep"}
+    assert set(payload["types"]["sleep"]["raw_by_model"]) == {"yolo11s_joint"}
+    # 同一帧共享 bmodel 仍只推理一次
+    assert cache.get("fire_smoke.bmodel").calls == 1
+
+
 def test_run_rejects_empty_frame_and_can_skip_jpeg():
     det = WorkerDetector(model_cache=BModelCache(factory=FakeRunner), encode_jpeg=False)
     with pytest.raises(ValueError):

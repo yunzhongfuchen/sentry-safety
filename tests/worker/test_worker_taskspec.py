@@ -24,6 +24,33 @@ def _spec(cam="cam1", dtypes=None):
 def test_validate_ok_and_enabled_types():
     spec = validate(_spec())
     assert enabled_types(spec) == ["fire"]
+    assert dispatchable_types(spec) == ["fire"]
+
+
+def test_validate_accepts_preview_types():
+    spec = _spec()
+    spec["preview_types"] = {
+        "sleep": {"post_process": "yolo_pose",
+                  "models": [{"model_key": "p1", "bmodel": "p.bmodel", "conf_floor": 0.25}]},
+    }
+    out = validate(spec)
+    assert enabled_types(out) == ["fire"]
+    assert set(dispatchable_types(out)) == {"fire", "sleep"}
+
+
+@pytest.mark.parametrize("bad,msg", [
+    ([], "preview_types"),
+    ({}, "preview_types"),
+    ({"sleep": {}}, "models"),
+    ({"sleep": {"models": [{"model_key": "k"}]}}, "bmodel"),
+    ({"sleep": {"post_process": "nope", "models": [{"model_key": "k", "bmodel": "a"}]}}, "post_process"),
+])
+def test_validate_rejects_bad_preview_types(bad, msg):
+    spec = _spec()
+    spec["preview_types"] = bad
+    with pytest.raises(TaskSpecError) as e:
+        validate(spec)
+    assert msg in str(e.value)
 
 
 @pytest.mark.parametrize("mutate,msg", [
@@ -90,3 +117,4 @@ def test_store_leaves_no_temp_files(tmp_path):
     assert not [f for f in os.listdir(str(d)) if f.startswith(".tmp-")]
     with open(os.path.join(str(d), "cam0.json"), encoding="utf-8") as f:
         assert json.load(f)["camera_id"] == "cam0"
+from worker.taskspec import dispatchable_types

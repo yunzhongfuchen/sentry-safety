@@ -9,6 +9,7 @@ Type=simple
 WorkingDirectory=/opt/sentry-worker
 Environment=PYTHONPATH=/opt/sentry-worker:/opt/sophon/sophon-opencv_0.12.0/opencv-python
 Environment=PYTHONUNBUFFERED=1
+Environment=OPENCV_FFMPEG_CAPTURE_OPTIONS=rtsp_transport;tcp
 ExecStart=/usr/bin/python3 /opt/sentry-worker/worker/agent.py --config /etc/sentry-worker/worker.json
 Restart=always
 RestartSec=3

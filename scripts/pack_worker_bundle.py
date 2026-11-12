@@ -24,6 +24,7 @@ MEMBERS = [
     "worker/detect.py",
     "worker/postprocess.py",
     "worker/preprocess.py",
+    "worker/pose.py",
     "worker/taskspec.py",
     "worker/__init__.py",
     "deploy/sentry-worker.service",

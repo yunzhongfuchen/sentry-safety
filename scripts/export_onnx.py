@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 
@@ -76,7 +77,9 @@ def export(weights: str, out: str, imgsz: int, opset: int, dynamic: bool, simpli
     )
     exported = str(exported)
     if os.path.abspath(exported) != os.path.abspath(out):
-        os.replace(exported, out)
+        # ultralytics 把 onnx 写在权重同目录；权重跨盘（如桌面 C:）时 os.replace 会失败
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        shutil.move(exported, out)
     return json.dumps({str(k): str(v) for k, v in dict(names).items()}, ensure_ascii=False)
 
 

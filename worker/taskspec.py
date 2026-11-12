@@ -28,8 +28,20 @@ def validate(spec) -> dict:
     cam = spec.get("camera_id")
     _require(isinstance(cam, str) and cam.strip(), "camera_id 必须是非空字符串")
     types = spec.get("types")
-    _require(isinstance(types, dict) and types, "types 必须是非空对象")
-    for dtype, tdef in types.items():
+    _validate_type_section(types, "types")
+    preview = spec.get("preview_types")
+    if preview is not None:
+        _validate_type_section(preview, "preview_types")
+    decode = spec.get("decode")
+    if decode is not None:
+        _require(isinstance(decode, dict), "decode 必须是对象")
+    return spec
+
+
+def _validate_type_section(section, label: str) -> None:
+    """校验 types / preview_types 段（结构一致，仅标签不同）。"""
+    _require(isinstance(section, dict) and section, f"{label} 必须是非空对象")
+    for dtype, tdef in section.items():
         _require(isinstance(dtype, str) and dtype.strip(), f"类型名非法: {dtype!r}")
         _require(isinstance(tdef, dict), f"{dtype}: 类型定义必须是对象")
         models = tdef.get("models")
@@ -46,14 +58,15 @@ def validate(spec) -> dict:
             _require(isinstance(ps, (int, float)) and ps > 0, f"{dtype}: pixel_scale 非法")
         pp = tdef.get("post_process", "yolo_box")
         _require(pp in _POST_PROCESSES, f"{dtype}: post_process 非法: {pp!r}")
-    decode = spec.get("decode")
-    if decode is not None:
-        _require(isinstance(decode, dict), "decode 必须是对象")
-    return spec
 
 
 def enabled_types(spec: dict) -> List[str]:
     return list((spec.get("types") or {}).keys())
+
+
+def dispatchable_types(spec: dict) -> List[str]:
+    """worker 能推理的全部类型 = types ∪ preview_types（preview 仅供监控页画框）。"""
+    return list((spec.get("preview_types") or {})) + list((spec.get("types") or {}))
 
 
 class TaskStore:

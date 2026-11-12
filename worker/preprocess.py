@@ -61,27 +61,38 @@ def preprocess(frame_bgr: np.ndarray, input_shape, input_dtype: int,
     (w, h), layout = _layout(input_shape)
     img = cv2.resize(frame_bgr, (w, h))            # 与主机一致：直接 resize（无 letterbox）
     img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    data = img.astype(np.float32)
+    # NHWC→NCHW 的转置拷贝先在 uint8 上做：要搬运的字节只有 float32 的 1/4，
+    # 实测这一步从 ~10ms 降到 ~2.5ms（720p→640 单帧预处理 21ms → 9ms，见
+    # docs/superpowers/notes/2026-10-09-node-inference-ceiling.md）。
+    if layout == "nchw":
+        img = np.ascontiguousarray(np.transpose(img, (2, 0, 1)))
+
     scale = float(scale) if scale else 1.0
     zp = float(zero_point or 0.0)
     pixel_scale = float(pixel_scale) if pixel_scale else 1.0
-    scaled = data * pixel_scale
+    f32 = np.float32
 
     if int(input_dtype) == BM_FLOAT32:
-        out = (scaled - zp) * scale
+        # (pixel * pixel_scale - zp) * scale；全程 float32 就地运算，与旧式逐值相同，
+        # 但少 2~3 次整块分配与二次搬运。
+        out = np.multiply(img, f32(pixel_scale), dtype=np.float32)
+        if zp != 0.0:
+            out -= f32(zp)
+        if scale != 1.0:
+            out *= f32(scale)
     elif int(input_dtype) == BM_UINT8:
         if abs(scale - 1.0) < _EPS and abs(pixel_scale - 1.0) < _EPS:
-            out = data
+            out = img
         else:
-            out = np.round(scaled / scale) + zp
-        out = np.clip(out, 0, 255)
+            out = np.round(np.multiply(img, f32(pixel_scale), dtype=np.float32) / f32(scale)) + f32(zp)
+            out = np.clip(out, 0, 255)
         out = out.astype(np.uint8)
     elif int(input_dtype) == BM_INT8:
-        out = np.clip(np.round(scaled / scale) + zp, -128, 127).astype(np.int8)
+        out = np.round(np.multiply(img, f32(pixel_scale), dtype=np.float32) / f32(scale)) + f32(zp)
+        out = np.clip(out, -128, 127).astype(np.int8)
     else:
         raise ValueError(f"未支持的 bmodel 输入 dtype: {input_dtype}")
 
     if layout == "nchw":
-        out = np.transpose(out, (2, 0, 1))
         out = np.expand_dims(out, axis=0)
     return np.ascontiguousarray(out)

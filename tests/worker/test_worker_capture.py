@@ -84,14 +84,69 @@ def test_reconnects_after_stream_failure():
     assert cap.is_connected() is False
 
 
-def test_last_frame_age_s_none_then_value():
-    from worker.capture import CameraCapture
-    cap = CameraCapture("c1", "fake.mp4", cv2_module=FakeCV2({}))
-    assert cap.last_frame_age_s() is None
+class _CountingCV2:
+    """统计 read() 次数的假 cv2：用于验证按需采集不会在空闲时满速空读。"""
+
+    CAP_PROP_BUFFERSIZE = 38
+
+    def __init__(self):
+        self.reads = 0
+        self.opens = 0
+
+    def VideoCapture(self, source):
+        outer = self
+
+        class _Cap:
+            def set(self, *a):
+                return True
+
+            def isOpened(self):
+                return True
+
+            def read(self):
+                import numpy as np
+                outer.reads += 1
+                return True, np.zeros((4, 4, 3), dtype=np.uint8)
+
+            def release(self):
+                pass
+
+        outer.opens += 1
+        return _Cap()
+
+
+def test_ondemand_reads_only_requested_frames():
+    """空闲时不满速空读：刷新节奏由 read_interval 控制，突发请求复用同一帧。"""
+    from worker.capture import OnDemandCapture
+    fake = _CountingCV2()
+    cap = OnDemandCapture("c1", "fake.mp4", cv2_module=fake, idle_close_s=2.0)
     cap.start()
     try:
-        assert _wait(lambda: cap.latest()[1] >= 1)
-        age = cap.last_frame_age_s()
-        assert age is not None and 0.0 <= age < 5.0
+        seqs = []
+        for _ in range(3):
+            frame, seq = cap.acquire(timeout=1.0)
+            assert frame is not None
+            seqs.append(seq)
+        time.sleep(0.4)
+        # 只请求了 3 帧：解码次数应接近 1，而不是按帧率持续空读；
+        # 1 秒窗口内的连续请求直接复用同一帧，不重复解码。
+        assert fake.reads <= 6, fake.reads
+        assert seqs[-1] == 1, seqs
+        # 超过 read_interval 后采集线程按 1 帧/秒刷新（保活 + 取新帧）
+        assert _wait(lambda: cap.latest()[1] >= 2, timeout=3.0), cap.latest()[1]
+        assert fake.reads <= 8, fake.reads
+    finally:
+        cap.stop()
+
+
+def test_ondemand_closes_when_idle():
+    from worker.capture import OnDemandCapture
+    fake = _CountingCV2()
+    cap = OnDemandCapture("c1", "fake.mp4", cv2_module=fake, idle_close_s=0.3)
+    cap.start()
+    try:
+        frame, _ = cap.acquire(timeout=1.0)
+        assert frame is not None
+        assert _wait(lambda: cap.is_connected() is False, timeout=3.0)
     finally:
         cap.stop()

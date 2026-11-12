@@ -8,6 +8,8 @@
       "frame_jpeg_b64": str,   # **实际推理的那一帧**
       "frame_seq": int, "roi_applied": bool, "infer_ms": float,
     }
+`post_process == "yolo_pose"` 的类型改回传 `{"pose_subjects": [subject, ...]}`，
+由主机 `backend/remote/result.pose_result_from_subjects` 包装（见 worker/pose.py）。
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 
 from worker.postprocess import decode_yolo, group_raw_by_model
+from worker.pose import PERSON_MIN_SCORE, decode_yolo_pose, subjects_payload
 from worker.preprocess import preprocess
 
 logger = logging.getLogger(__name__)
@@ -108,6 +111,56 @@ class WorkerDetector:
             raise RuntimeError("JPEG 编码失败")
         return base64.b64encode(buf.tobytes()).decode("ascii")
 
+    def _gate_person_boxes(self, gate: Optional[dict], frame: np.ndarray) -> Optional[list]:
+        """门控模型（如检测模型的 person/face 类）给出的人体证据框。
+
+        返回 None 表示"未配置门控"，调用方应退回纯置信度门控；返回 [] 表示
+        "配了门控但这帧没有人体证据"，睡岗必须被否掉。
+        """
+        if not gate:
+            return None
+        runner = self.models.get(gate.get("bmodel"))
+        if runner is None:
+            logger.warning("门控模型 %s 未加载，退回置信度门控", gate.get("bmodel"))
+            return None
+        inp = preprocess(frame, runner.input_shapes[0], runner.input_dtypes[0],
+                         scale=runner.input_scales[0],
+                         zero_point=runner.input_zero_points[0],
+                         pixel_scale=float(gate.get("pixel_scale", 1.0)))
+        boxes = decode_yolo(runner.infer([inp]), frame.shape[:2],
+                            conf_floor=float(gate.get("conf_floor", 0.3)),
+                            input_size=self._input_size(runner))
+        classes = {int(c) for c in (gate.get("classes") or [])}
+        if classes:
+            boxes = [b for b in boxes if b.get("class_id") in classes]
+        return [list(b["xyxy"]) for b in boxes]
+
+    def _run_pose(self, tdef: dict, frame: np.ndarray) -> list:
+        """yolo_pose 类型：姿态模型推理一次，解码关键点 + 判睡，返回 pose_subjects。"""
+        models = tdef.get("models") or []
+        if not models:
+            return []
+        model = models[0]
+        runner = self.models.get(model["bmodel"])
+        inp = preprocess(frame, runner.input_shapes[0], runner.input_dtypes[0],
+                         scale=runner.input_scales[0],
+                         zero_point=runner.input_zero_points[0],
+                         pixel_scale=float(model.get("pixel_scale", 1.0)))
+        outputs = runner.infer([inp])
+        kpt_shape = tdef.get("kpt_shape") or model.get("kpt_shape")
+        if kpt_shape:
+            num_kpts, kpt_dim = int(kpt_shape[0]), int(kpt_shape[1])
+        else:
+            num_kpts, kpt_dim = 17, 3
+        subjects = decode_yolo_pose(
+            outputs, frame.shape[:2],
+            conf_floor=float(model.get("conf_floor", 0.25)),
+            input_size=self._input_size(runner),
+            num_kpts=num_kpts, kpt_dim=kpt_dim,
+            person_boxes=self._gate_person_boxes(tdef.get("gate"), frame),
+            person_min_score=float(model.get("person_min_score", PERSON_MIN_SCORE)))
+        return subjects_payload(subjects)
+
     # -- 主流程 ---------------------------------------------------------
     def run(self, camera_id: str, spec: dict, dtypes: Sequence[str],
             frame: np.ndarray, frame_seq: int = 0, request_id: str = "") -> dict:
@@ -115,8 +168,10 @@ class WorkerDetector:
         if frame is None or getattr(frame, "size", 0) == 0:
             raise ValueError("空帧，无法检测")
         spec_types = spec.get("types") or {}
-        requested = [d for d in dtypes if d in spec_types]
-        missing = [d for d in dtypes if d not in spec_types]
+        preview_types = spec.get("preview_types") or {}
+        all_types = {**preview_types, **spec_types}
+        requested = [d for d in dtypes if d in all_types]
+        missing = [d for d in dtypes if d not in all_types]
         if missing:
             # 与主机 §13.1-4 的相机级原子性呼应：未下发的类型绝不猜，记 warning 并跳过
             logger.warning("相机 %s 请求了未下发类型 %s，已跳过", camera_id, missing)
@@ -125,8 +180,13 @@ class WorkerDetector:
         boxes_by_bmodel: Dict[str, List[dict]] = {}
         types_out: Dict[str, dict] = {}
         for dtype in requested:
+            tdef = all_types[dtype]
+            post_process = tdef.get("post_process", "yolo_box")
+            if post_process == "yolo_pose":
+                types_out[dtype] = {"pose_subjects": self._run_pose(tdef, frame)}
+                continue
             raw_by_model = {}
-            for model in spec_types[dtype].get("models", []):
+            for model in tdef.get("models", []):
                 bmodel = model["bmodel"]
                 if bmodel not in boxes_by_bmodel:      # 同一帧同一模型只推理一次
                     runner = self.models.get(bmodel)

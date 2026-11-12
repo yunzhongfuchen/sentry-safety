@@ -17,8 +17,21 @@
 | `/opt/sentry-worker/models/` | bmodel 存放处（TaskSpec 里的 `bmodel` 字段为文件名） |
 | `/etc/systemd/system/sentry-worker.service` | systemd 单元 |
 
+## 检测类型与后处理
+- `yolo_box` / `yolo_relation`：`worker/postprocess.decode_yolo` 解码检测头，回传 `raw_by_model`。
+- `yolo_pose`：`worker/pose.decode_yolo_pose` 解码姿态头（框 + 17×3 关键点）+ 睡姿判定，
+  回传 `pose_subjects`（主机 `backend/remote/result.pose_result_from_subjects` 包装成标准 result）。
+  纯 numpy，不依赖 ultralytics；`kpt_shape` 可由 TaskSpec 覆盖（默认 `(17,3)`）。
+
+## TaskSpec 的两段类型
+- `types`：该相机**已启用**的算法（主机告警采样只会请求这些）。
+- `preview_types`（可选）：**已转换但未启用**的算法，仅供监控页主画面画框预览。
+  `/detect` 接受 `types ∪ preview_types`；`preview_types` 里的类型缺 bmodel 时直接省略。
+  两者结构完全一致（`models[]` / `post_process` / `roi` …），由 `worker/taskspec.validate` 同等校验。
+
 ## 端点
 - `POST /task`（`X-Worker-Token`）：下发 TaskSpec
+- `DELETE /task?camera_id=`（`X-Worker-Token`）：撤销该相机 TaskSpec 并停止采集（相机删除/改回本地推理）
 - `POST /detect`（`X-Worker-Token`）：**立即 ack**，随后后台推理并把结果 POST 回 `{host_url}/api/worker/result`
 - `GET /health`：健康检查（无需 token）
 - `POST /heartbeat`：心跳 ack

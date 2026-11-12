@@ -336,3 +336,79 @@ def test_health_reports_latency_metrics(tmp_path):
     assert lat["avg"] == 1.0
     assert "frame_age_s" in body["cameras"][0]
     svc.stop()
+
+
+def test_remove_task_stops_capture_and_forgets(tmp_path):
+    """DELETE /task 语义：删除落盘 TaskSpec 并停止该相机采集。"""
+    svc = _service(tmp_path)
+    svc.handle_task(_spec("cam1"))
+    code, body = svc.handle_remove_task({"camera_id": "cam1"})
+    assert code == 200 and body == {"status": "ok", "camera_id": "cam1", "removed": True}
+    assert svc.store.get("cam1") is None
+    assert svc.created_captures[0].stopped is True
+    assert svc.handle_health()[1]["tasks"] == []
+    # 再次删除幂等
+    code, body = svc.handle_remove_task({"camera_id": "cam1"})
+    assert code == 200 and body["removed"] is False
+    assert svc.handle_remove_task({})[0] == 400
+    svc.stop()
+
+
+def test_http_delete_task_round_trip(tmp_path):
+    svc = _service(tmp_path)
+    svc.handle_task(_spec())
+    server = svc.make_server()
+    port = server.server_address[1]
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        req = urllib.request.Request(f"{base}/task?camera_id=cam1", method="DELETE",
+                                     headers={"X-Worker-Token": "wrong"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=5)
+        assert e.value.code == 401
+
+        req = urllib.request.Request(f"{base}/task?camera_id=cam1", method="DELETE",
+                                     headers={"X-Worker-Token": "tok"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            assert r.status == 200 and json.loads(r.read())["removed"] is True
+        assert svc.store.get("cam1") is None
+
+        req = urllib.request.Request(f"{base}/nope", method="DELETE",
+                                     headers={"X-Worker-Token": "tok"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=5)
+        assert e.value.code == 404
+    finally:
+        server.shutdown()
+        svc.stop()
+def test_capture_mode_defaults_to_continuous():
+    assert ag.WorkerService._capture_mode({}) == "continuous"
+    assert ag.WorkerService._capture_mode({"decode": {}}) == "continuous"
+    assert ag.WorkerService._capture_mode({"decode": {"mode": None}}) == "continuous"
+
+
+def test_capture_mode_normalizes_ondemand():
+    assert ag.WorkerService._capture_mode({"decode": {"mode": "OnDemand"}}) == "ondemand"
+
+
+def test_build_capture_selects_ondemand_without_factory():
+    svc = ag.WorkerService({"token": "tok", "capture_idle_close_s": 2.5},
+                           detector=FakeDetector(), poster=FakePoster())
+    cap = svc._build_capture("cam1", "rtsp://x/y", {"decode": {"mode": "ondemand"}})
+    assert isinstance(cap, ag.OnDemandCapture)
+    assert cap._idle_close_s == 2.5
+
+
+def test_build_capture_defaults_to_continuous_capture():
+    svc = ag.WorkerService({"token": "tok"}, detector=FakeDetector(), poster=FakePoster())
+    cap = svc._build_capture("cam1", "rtsp://x/y", {})
+    assert isinstance(cap, ag.CameraCapture)
+
+
+def test_build_capture_factory_takes_precedence():
+    sentinel = object()
+    svc = ag.WorkerService({"token": "tok"}, detector=FakeDetector(), poster=FakePoster(),
+                           capture_factory=lambda c, s: sentinel)
+    assert svc._build_capture("cam1", "rtsp://x/y", {"decode": {"mode": "ondemand"}}) is sentinel

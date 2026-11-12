@@ -8,6 +8,8 @@
   "max_concurrency": 4,
   "max_inflight": 8,
   "max_request_age_s": 5.0,
+  "acquire_timeout_s": 6.0,
+  "capture_idle_close_s": 0.4,
   "jpeg_quality": 85,
   "log_level": "INFO"
 }

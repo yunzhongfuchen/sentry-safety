@@ -241,3 +241,84 @@ def test_preprocess_quant_paths_and_layouts():
         pre.preprocess(frame, [1, 3, 32, 32], 99)
     with pytest.raises(ValueError):
         pre.preprocess(np.zeros((0, 0, 3), np.uint8), [1, 3, 8, 8], pre.BM_FLOAT32)
+
+
+# ---------------------------------------------- 优化后的 preprocess 逐值 parity
+#
+# 2026-10-09 性能优化：NHWC→NCHW 的转置拷贝改到 uint8 上做，float 路径改为就地运算
+# （720p→640 单帧 21ms → 9ms；见 docs/superpowers/notes/2026-10-09-node-inference-ceiling.md）。
+# 这里用「旧实现忠实转写」做**逐值**断言，防止优化悄悄改变数值。
+
+def _ref_preprocess(frame, input_shape, input_dtype, scale=1.0, zero_point=0.0,
+                    pixel_scale=1.0):
+    """优化前实现的忠实转写（逐值参考）。"""
+    import cv2
+    dims = [int(d) for d in input_shape]
+    if len(dims) == 4:
+        _n, c, h, w = dims
+        layout = "nchw"
+    else:
+        h, w, c = dims
+        layout = "nhwc"
+    img = cv2.resize(frame, (w, h))
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    data = img.astype(np.float32)
+    scale = float(scale) if scale else 1.0
+    zp = float(zero_point or 0.0)
+    pixel_scale = float(pixel_scale) if pixel_scale else 1.0
+    scaled = data * pixel_scale
+
+    if int(input_dtype) == pre.BM_FLOAT32:
+        out = (scaled - zp) * scale
+    elif int(input_dtype) == pre.BM_UINT8:
+        if abs(scale - 1.0) < pre._EPS and abs(pixel_scale - 1.0) < pre._EPS:
+            out = data
+        else:
+            out = np.round(scaled / scale) + zp
+        out = np.clip(out, 0, 255).astype(np.uint8)
+    elif int(input_dtype) == pre.BM_INT8:
+        out = np.clip(np.round(scaled / scale) + zp, -128, 127).astype(np.int8)
+    else:
+        raise ValueError(input_dtype)
+
+    if layout == "nchw":
+        out = np.transpose(out, (2, 0, 1))
+        out = np.expand_dims(out, axis=0)
+    return np.ascontiguousarray(out)
+
+
+_PARITY_CASES = [
+    (pre.BM_FLOAT32, [1, 3, 64, 64], 1.0, 0.0, 1.0),
+    (pre.BM_FLOAT32, [1, 3, 64, 64], 1.0, 0.0, 1.0 / 255.0),
+    (pre.BM_FLOAT32, [1, 3, 64, 64], 1.0, 0.0, 0.5),
+    (pre.BM_FLOAT32, [1, 3, 64, 64], 0.5, 0.0, 1.0 / 255.0),
+    (pre.BM_FLOAT32, [1, 3, 64, 64], 1.0, 3.0, 1.0 / 255.0),
+    (pre.BM_FLOAT32, [1, 3, 64, 64], 0.25, -2.0, 1.0),
+    (pre.BM_FLOAT32, [64, 64, 3], 1.0, 0.0, 1.0 / 255.0),
+    (pre.BM_UINT8, [1, 3, 64, 64], 1.0, 0.0, 1.0),
+    (pre.BM_UINT8, [1, 3, 64, 64], 1.0 / 255.0, 0.0, 1.0 / 255.0),
+    (pre.BM_UINT8, [1, 3, 64, 64], 0.5, 0.0, 1.0 / 255.0),
+    (pre.BM_UINT8, [1, 3, 64, 64], 0.5, 3.0, 1.0 / 255.0),
+    (pre.BM_UINT8, [64, 64, 3], 1.0 / 255.0, 0.0, 1.0 / 255.0),
+    (pre.BM_INT8, [1, 3, 64, 64], 1.0 / 255.0, 0.0, 1.0 / 255.0),
+    (pre.BM_INT8, [64, 64, 3], 0.5, -4.0, 1.0 / 255.0),
+]
+
+
+@pytest.mark.parametrize("dtype,shape,scale,zp,ps", _PARITY_CASES)
+def test_preprocess_optimized_is_bit_exact_vs_reference(dtype, shape, scale, zp, ps):
+    frame = _frame()
+    got = pre.preprocess(frame, shape, dtype, scale=scale, zero_point=zp, pixel_scale=ps)
+    ref = _ref_preprocess(frame, shape, dtype, scale=scale, zero_point=zp, pixel_scale=ps)
+    assert got.dtype == ref.dtype
+    assert got.shape == ref.shape
+    assert np.array_equal(got, ref), "preprocess 优化改变了数值"
+
+
+def test_preprocess_returns_c_contiguous_for_bm_memcpy():
+    """bm_memcpy_s2d 直接吃 buffer 指针，输出必须是 C 连续（转置后不能是 view）。"""
+    frame = _frame()
+    for shape in ([1, 3, 64, 64], [64, 64, 3]):
+        for dtype in (pre.BM_FLOAT32, pre.BM_UINT8, pre.BM_INT8):
+            out = pre.preprocess(frame, shape, dtype, scale=1.0 / 255.0)
+            assert out.flags["C_CONTIGUOUS"], f"{shape} {dtype} 不是 C 连续"

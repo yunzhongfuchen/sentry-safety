@@ -21,12 +21,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable, Dict, Optional, Tuple
 
-from worker.capture import CameraCapture
+from worker.capture import CameraCapture, OnDemandCapture
 from worker.detect import WorkerDetector
 from worker.taskspec import TaskSpecError, TaskStore, enabled_types
 
@@ -95,7 +96,12 @@ class WorkerService:
         self.detector = detector if detector is not None else WorkerDetector(
             jpeg_quality=self.jpeg_quality,
             model_dir=str(self.cfg.get("model_dir", "/opt/sentry-worker/models")))
-        self._capture_factory = capture_factory or (lambda cid, src: CameraCapture(cid, src))
+        self._capture_factory = capture_factory
+        self._capture_idle_close_s = float(self.cfg.get("capture_idle_close_s", 0.4))
+        # 常连模式下刷新“最新帧”的节奏（秒）；<=0 表示退回旧的“每次检测读一帧”行为
+        self._capture_read_interval_s = float(self.cfg.get("capture_read_interval_s", 1.0))
+        # 真机主码流 RTSP 连接后需等 I 帧才能解码，默认给到 6s（相机 I 帧间隔建议 <=2s）
+        self._acquire_timeout_s = float(self.cfg.get("acquire_timeout_s", 6.0))
         self.poster = poster if poster is not None else ResultPoster(self.host_url, self.token)
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(self.cfg.get("max_concurrency", 4))),
@@ -125,12 +131,28 @@ class WorkerService:
         logger.info("已恢复 %d 路相机配置: %s", len(specs), sorted(specs))
         return specs
 
+    @staticmethod
+    def _capture_mode(spec: dict) -> str:
+        """TaskSpec.decode.mode：continuous（默认，常连）/ ondemand（只在检测窗口内连）。"""
+        return str((spec.get("decode") or {}).get("mode") or "continuous").lower()
+
+    def _build_capture(self, camera_id: str, source: str, spec: dict):
+        if self._capture_factory is not None:
+            return self._capture_factory(camera_id, source)
+        if self._capture_mode(spec) == "ondemand":
+            return OnDemandCapture(camera_id, source,
+                                   idle_close_s=self._capture_idle_close_s,
+                                   read_interval_s=self._capture_read_interval_s)
+        return CameraCapture(camera_id, source)
+
     def _ensure_capture(self, spec: dict):
         cam = spec["camera_id"]
         source = spec.get("source")
+        mode = self._capture_mode(spec)
         with self._lock:
             existing = self._captures.get(cam)
-            if existing is not None and getattr(existing, "source", None) == source:
+            if existing is not None and getattr(existing, "source", None) == source \
+                    and getattr(existing, "mode", None) == mode:
                 return existing
             if existing is not None:
                 try:
@@ -140,7 +162,8 @@ class WorkerService:
             if source is None:
                 self._captures.pop(cam, None)
                 return None
-            cap = self._capture_factory(cam, source)
+            cap = self._build_capture(cam, source, spec)
+            cap.mode = mode
             self._captures[cam] = cap
         cap.start()
         return cap
@@ -219,6 +242,21 @@ class WorkerService:
         return 200, {"status": "ok", "camera_id": spec["camera_id"],
                      "types": enabled_types(spec)}
 
+    def handle_remove_task(self, payload: dict) -> Tuple[int, dict]:
+        """撤销相机任务：删除 TaskSpec 落盘并停止该相机采集（主机侧删除相机/转回本地）。"""
+        cam = (payload or {}).get("camera_id")
+        if not cam:
+            return 400, {"status": "error", "detail": "缺少 camera_id"}
+        removed = self.store.remove(cam)
+        with self._lock:
+            cap = self._captures.pop(cam, None)
+        if cap is not None:
+            try:
+                cap.stop()
+            except Exception:
+                pass
+        return 200, {"status": "ok", "camera_id": cam, "removed": removed}
+
     def handle_detect(self, payload: dict) -> Tuple[int, dict]:
         cam = payload.get("camera_id")
         dtypes = payload.get("types") or []
@@ -262,7 +300,11 @@ class WorkerService:
     def _do_detect_inner(self, spec: dict, cap, camera_id: str, dtypes: list, rid: str):
         self.stats["detect"] += 1
         try:
-            frame, seq = cap.latest()
+            acquire = getattr(cap, "acquire", None)
+            if callable(acquire):
+                frame, seq = acquire(timeout=self._acquire_timeout_s)
+            else:
+                frame, seq = cap.latest()
             if frame is None:
                 self.stats["no_frame"] += 1
                 logger.info("相机 %s 暂无帧，跳过 request_id=%s", camera_id, rid)
@@ -346,6 +388,21 @@ class WorkerService:
                     self._send(401, {"status": "error", "detail": "invalid token"})
                     return
                 code, body = handler(self._body())
+                self._send(code, body)
+
+            def do_DELETE(self):
+                path = self.path.split("?")[0]
+                token = self.headers.get(TOKEN_HEADER)
+                if not service.check_token(token):
+                    logger.warning("token 校验失败: %s from %s", path, self.address_string())
+                    self._send(401, {"status": "error", "detail": "invalid token"})
+                    return
+                if path != "/task":
+                    self._send(404, {"status": "error", "detail": "not found"})
+                    return
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                cam = (query.get("camera_id") or [None])[0]
+                code, body = service.handle_remove_task({"camera_id": cam})
                 self._send(code, body)
 
         return Handler

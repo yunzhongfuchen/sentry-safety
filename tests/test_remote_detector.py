@@ -282,3 +282,163 @@ def test_vlm_multiframe_sequence_matches_evidence_frames(monkeypatch):
         nearest = min(fills, key=lambda f: abs(mean_v - f))
         assert nearest == fill
 
+
+class _StubClient:
+    def __init__(self, status="accepted"):
+        self.status = status
+        self.calls = []
+
+    def detect(self, camera_id, types, request_id):
+        self.calls.append((camera_id, tuple(types), request_id))
+        return {"status": self.status, "request_id": request_id}
+
+
+class _DisplayManager(_StubManager):
+    """带 client_for/types_for 的 manager 桩（主画面远端检测需要）。"""
+
+    def __init__(self, remote=True, client=None, types=("fire",)):
+        self._remote = remote
+        self._client = client
+        self._types = set(types)
+
+    def is_remote(self, cid):
+        return self._remote
+
+    def client_for(self, cid):
+        return self._client
+
+    def types_for(self, cid):
+        return set(self._types)
+
+
+def test_display_detect_routes_worker_result_to_callback(wired):
+    """主画面远端检测：结果只送 callback，不触发告警、不占用告警 in-flight 账本。"""
+    md, _d0, _cam, triggers, _old = wired
+    det = RemoteDetector(md, _DisplayManager(client=_StubClient()), _StubDetector())
+    got = []
+    rid = det.submit_display_detect(
+        "cam1", ["fire"], lambda cid, res, size: got.append((cid, res, size))
+    )
+    assert rid is not None
+    det.on_worker_result(_result_payload(rid, _jpeg_b64()))
+    assert len(got) == 1
+    cid, res, size = got[0]
+    assert cid == "cam1"
+    assert res["fire"]["boxes"] == [[1, 2, 30, 40]]
+    assert size == (32, 32)
+    assert triggers == []  # 主画面检测绝不告警
+
+
+def test_display_detect_does_not_block_alarm_ledger(wired):
+    """显示请求与告警采样账本隔离：在途显示请求不妨碍该类型告警派发。"""
+    md, _d0, _cam, _t, _old = wired
+    det = RemoteDetector(md, _DisplayManager(client=_StubClient()), _StubDetector())
+    rid = det.submit_display_detect("cam1", ["fire"], lambda *a: None)
+    assert rid is not None
+    assert det.is_busy("cam1", "fire") is False
+    assert det.register_pending("cam1", ["fire"]) is not None
+
+
+def test_display_detect_returns_none_when_not_dispatchable(wired):
+    md, *_ = wired
+    not_remote = RemoteDetector(md, _DisplayManager(remote=False, client=_StubClient()), _StubDetector())
+    assert not_remote.submit_display_detect("cam1", ["fire"], lambda *a: None) is None
+    no_client = RemoteDetector(md, _DisplayManager(client=None), _StubDetector())
+    assert no_client.submit_display_detect("cam1", ["fire"], lambda *a: None) is None
+    empty = RemoteDetector(md, _DisplayManager(client=_StubClient()), _StubDetector())
+    assert empty.submit_display_detect("cam1", [], lambda *a: None) is None
+
+
+def test_remote_types_for_delegates_to_manager(wired):
+    md, *_ = wired
+    det = RemoteDetector(md, _DisplayManager(types=("fire", "smoke")), _StubDetector())
+    assert det.remote_types_for("cam1") == {"fire", "smoke"}
+
+
+def test_display_detect_busy_ack_releases_pending(wired):
+    """worker 未受理（busy）时立即释放显示账本并通知调用方释放占位，迟到结果不回调。"""
+    md, *_ = wired
+    det = RemoteDetector(md, _DisplayManager(client=_StubClient(status="busy")), _StubDetector())
+    got = []
+    rid = det.submit_display_detect("cam1", ["fire"], lambda *a: got.append(a))
+    assert rid is not None
+    deadline = time.time() + 2.0
+    while det._display_pending and time.time() < deadline:
+        time.sleep(0.01)
+    assert det._display_pending == {}
+    # busy 时立即回调一次 (cid, None, None) 释放在途占位，避免主画面空等整个租约
+    assert got == [("cam1", None, None)]
+    det.on_worker_result(_result_payload(rid, _jpeg_b64()))
+    assert got == [("cam1", None, None)]  # 迟到结果不再回调
+
+
+
+# ---------------------------------------------------------------------------
+# pose（yolo_pose）：worker 回传 pose_subjects -> 主机包装成标准 result 并告警
+# ---------------------------------------------------------------------------
+
+SLEEP = {
+    "label": "睡岗", "color": "#eab308", "post_process": "yolo_pose",
+    "models": [{"model_key": "yolov8s-pose", "model_path": "yolov8s-pose.pt",
+                "model_confidence": 0.1}],
+    "rule": None,
+    "defaults": {"interval": 10, "threshold": 0.5, "cooldown": 60, "verification_frame_count": 1,
+                 "verification_frame_interval": 1.0, "consecutive_required": 1, "use_vlm": False,
+                 "static_filter": False, "overlap_filter": False},
+}
+
+
+class _PoseReg(_Reg):
+    def get(self, dt):
+        if dt == "sleep":
+            return SLEEP
+        return FIRE if dt == "fire" else None
+
+    def merge_camera_config(self, dt, cfg):
+        base = dict(SLEEP["defaults"] if dt == "sleep" else FIRE["defaults"])
+        base.update(cfg or {})
+        return base
+
+    def all_types(self):
+        return ["fire", "sleep"]
+
+
+def _pose_payload(rid, sleeping=True, conf=0.7):
+    return {"request_id": rid, "camera_id": "cam1", "frame_size": [32, 32],
+            "frame_jpeg_b64": _jpeg_b64(), "roi_applied": False,
+            "types": {"sleep": {"pose_subjects": [
+                {"box": [1, 2, 30, 40], "score": 0.8, "sleeping": sleeping,
+                 "sleep_confidence": conf, "posture": "仰卧",
+                 "keypoints": [[5, 5, 0.9]] * 17}]}}}
+
+
+def test_pose_worker_result_alarms(monkeypatch):
+    monkeypatch.setattr(detector_core, "registry", _PoseReg())
+    cam = _StubCamMgr()
+    captured = []
+    md = MultiDetector(cam, safety_detector=None, vlm_queue=None, strategy=_StubStrategy(),
+                       trigger_callback=lambda c, d, f, r: captured.append((c, d, r)))
+    md.register_camera("cam1", {"sleep": {"enabled": True}})
+    det = RemoteDetector(md, _StubManager(), _StubDetector())
+    rid = det.register_pending("cam1", ["sleep"])
+    det.on_worker_result(_pose_payload(rid, sleeping=True, conf=0.7))
+
+    assert len(captured) == 1
+    cid, dtype, res = captured[0]
+    assert (cid, dtype) == ("cam1", "sleep")
+    assert res["detected"] is True and res["count"] == 1
+    assert res["subjects"][0]["sleeping"] is True
+    assert res["max_confidence"] == 0.7
+
+
+def test_pose_worker_result_not_sleeping_no_alarm(monkeypatch):
+    monkeypatch.setattr(detector_core, "registry", _PoseReg())
+    cam = _StubCamMgr()
+    captured = []
+    md = MultiDetector(cam, safety_detector=None, vlm_queue=None, strategy=_StubStrategy(),
+                       trigger_callback=lambda c, d, f, r: captured.append((c, d, r)))
+    md.register_camera("cam1", {"sleep": {"enabled": True}})
+    det = RemoteDetector(md, _StubManager(), _StubDetector())
+    rid = det.register_pending("cam1", ["sleep"])
+    det.on_worker_result(_pose_payload(rid, sleeping=False, conf=0.0))
+    assert captured == []
