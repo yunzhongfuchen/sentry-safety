@@ -58,3 +58,13 @@ def test_global_settings_has_save_image_timestamp():
     assert "save_image_timestamp" in config.DEFAULT_GLOBAL_SETTINGS
     assert config.DEFAULT_GLOBAL_SETTINGS["save_image_timestamp"] is True
 
+
+def test_default_vlm_inspection_interval_is_zero():
+    from backend import config
+    assert config.DEFAULT_GLOBAL_SETTINGS["vlm_inspection_interval"] == 0
+
+
+def test_default_max_storage_mb_is_5000():
+    from backend import config
+    assert config.DEFAULT_GLOBAL_SETTINGS["max_storage_mb"] == 5000
+

@@ -39,7 +39,7 @@ class TestGetDefaultTypeConfig:
         dtc = get_default_type_config()
         assert dtc["fire"]["threshold"] == 0.6
         assert dtc["fire"]["interval"] == 1
-        assert dtc["fire"]["cooldown"] == 60
+        assert dtc["fire"]["cooldown"] == 1800
         assert dtc["sleep"]["interval"] == 60
         assert dtc["sleep"]["threshold"] == 0.7
 
@@ -100,7 +100,7 @@ class TestApplyCameraGlobals:
         assert result["detection_types"]["fire"]["enabled"] is True
         assert result["detection_types"]["fire"]["threshold"] == 0.99
         # 缺失字段从注册表默认值补全
-        assert result["detection_types"]["fire"]["cooldown"] == 60
+        assert result["detection_types"]["fire"]["cooldown"] == 1800
 
 
 class TestLoadCameraConfigs:

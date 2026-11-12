@@ -1,0 +1,11 @@
+/home/se8/sentry/logs/sentry-host.log {
+    su root root
+    daily
+    size 50M
+    rotate 7
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

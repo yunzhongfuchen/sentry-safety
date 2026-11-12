@@ -69,6 +69,39 @@
             box-shadow: var(--clay-shadow-pressed);
         }
         .model-card-actions { display: flex; gap: 8px; margin-top: 12px; }
+        .model-card-deploy {
+            margin-top: 12px;
+            padding-top: 10px;
+            border-top: 1px dashed var(--glass-edge);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .deploy-head { font-size: 12px; font-weight: 600; color: #0369a1; }
+        .deploy-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
+        .deploy-file { font-family: var(--font-mono); color: var(--text-secondary); word-break: break-all; }
+        .deploy-tag {
+            font-size: 11px;
+            padding: 1px 7px;
+            border-radius: 9px;
+            background: var(--bg-elevated);
+            color: var(--text-muted);
+            font-family: var(--font-mono);
+            white-space: nowrap;
+        }
+        .deploy-actions { display: flex; gap: 8px; }
+        .clay-button.btn-deploy {
+            background: #0284c7;
+            color: #fff;
+            box-shadow:
+                4px 4px 10px rgba(2, 132, 199, 0.25),
+                -4px -4px 10px rgba(255, 255, 255, 0.5);
+        }
+        .clay-button.btn-deploy:hover { background: #0369a1; }
+        .clay-button.btn-deploy:active {
+            transform: translateY(1px);
+            box-shadow: var(--clay-shadow-pressed);
+        }
         .modal-overlay { position: fixed; inset: 0; background: rgba(15,23,42,0.45); backdrop-filter: blur(6px); display: flex; align-items: center; justify-content: center; z-index: 1000; }
         .modal-box { background: var(--bg-soft); border: 1px solid var(--glass-edge); border-radius: var(--radius-lg); box-shadow: var(--glass-shadow); padding: 24px; width: 90%; max-width: 560px; max-height: 80vh; overflow-y: auto; }
         .toast { position: fixed; top: 80px; right: 24px; padding: 12px 22px; border-radius: var(--radius-md); font-size: 14px; font-weight: 500; z-index: 2000; box-shadow: var(--glass-shadow); }
@@ -101,6 +134,23 @@
                         <button class="clay-button" @click="openEdit(m)">编辑</button>
                         <button class="clay-button btn-replace" @click="openReplace(m)">更换权重</button>
                         <button class="clay-button btn-delete" @click="deleteModel(m)">删除</button>
+                    </div>
+                    <!-- BM1684X 部署（仅部署语境下出现；Windows 本地推理不显示） -->
+                    <div class="model-card-deploy" v-if="bmodelSupport">
+                        <div class="deploy-head">BM1684X 部署</div>
+                        <div class="deploy-row" v-if="hasDeploy(m)">
+                            <span class="deploy-file">{{ m.deployments.bm1684x.file }}</span>
+                            <span class="deploy-tag">{{ m.deployments.bm1684x.quant }}</span>
+                            <span class="deploy-tag">{{ m.deployments.bm1684x.input_size[0] }}×{{ m.deployments.bm1684x.input_size[1] }}</span>
+                            <span class="deploy-tag">ps {{ m.deployments.bm1684x.pixel_scale }}</span>
+                        </div>
+                        <div class="deploy-row" v-else>
+                            <span class="hint">未部署 — 该模型不会下发到节点</span>
+                        </div>
+                        <div class="deploy-actions">
+                            <button class="clay-button btn-deploy" @click="openDeploy(m)">{{ hasDeploy(m) ? '修改部署' : '添加部署' }}</button>
+                            <button class="clay-button" v-if="hasDeploy(m)" @click="clearDeploy(m)">清除部署</button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -162,6 +212,48 @@
             </div>
         </div>
 
+        <!-- BM1684X 部署弹窗 -->
+        <div v-if="deployDialog" class="modal-overlay" @click.self="deployDialog = null">
+            <div class="modal-box">
+                <h3 style="margin-bottom: 16px;">BM1684X 部署 — {{ deployDialog.name }}</h3>
+                <div class="form-field">
+                    <label>bmodel 文件名</label>
+                    <input v-model="deployDialog.file" placeholder="yolo11s_v5_std_f16.bmodel" />
+                    <span class="hint">worker 在自己的 models/ 目录（默认 /opt/sentry-worker/models）里按文件名解析，不要带路径</span>
+                </div>
+                <div class="form-field">
+                    <label>量化</label>
+                    <select v-model="deployDialog.quant">
+                        <option value="f16">f16</option>
+                        <option value="int8">int8</option>
+                        <option value="bf16">bf16</option>
+                        <option value="fp32">fp32</option>
+                    </select>
+                </div>
+                <div class="form-field">
+                    <label>输入尺寸（宽 × 高）</label>
+                    <div style="display: flex; gap: 8px; align-items: center;">
+                        <input type="number" min="1" v-model.number="deployDialog.width" />
+                        <span class="hint">×</span>
+                        <input type="number" min="1" v-model.number="deployDialog.height" />
+                    </div>
+                </div>
+                <div class="form-field">
+                    <label>pixel_scale（像素 → 模型输入域的系数）</label>
+                    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                        <input type="number" step="any" v-model.number="deployDialog.pixel_scale" style="flex: 1 1 140px;" />
+                        <button class="clay-button" style="padding: 4px 10px; font-size: 11px;" @click="deployDialog.pixel_scale = 0.00392156862745098">1/255</button>
+                        <button class="clay-button" style="padding: 4px 10px; font-size: 11px;" @click="deployDialog.pixel_scale = 1">1</button>
+                    </div>
+                    <span class="hint">/255 归一化的 YOLO 填 0.00392156862745098；bmodel 直接吃原始像素则填 1</span>
+                </div>
+                <div style="display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px;">
+                    <button class="clay-button" @click="deployDialog = null">取消</button>
+                    <button class="clay-button btn-deploy" :disabled="deploying" @click="saveDeploy">{{ deploying ? '保存中…' : '保存部署' }}</button>
+                </div>
+            </div>
+        </div>
+
         <div v-if="toast" :class="['toast', toast.type]">{{ toast.message }}</div>
     </div>
 
@@ -180,6 +272,9 @@
                 const sidebar = ref(getSidebarContext());
                 const uploadFile = ref(null);
                 const replaceFile = ref(null);
+                const bmodelSupport = ref(false);
+                const deployDialog = ref(null);
+                const deploying = ref(false);
 
                 sidebar.value.page = 'models';
 
@@ -192,7 +287,56 @@
                     try {
                         const data = await safeFetch('/models');
                         models.value = data.models || [];
+                        bmodelSupport.value = !!data.bmodel_support;
                     } catch (e) { showToast('加载模型失败', 'error'); }
+                }
+
+                // ---- BM1684X 部署 ----
+                function hasDeploy(m) {
+                    return !!(m.deployments && m.deployments.bm1684x);
+                }
+
+                function openDeploy(m) {
+                    const d = (m.deployments && m.deployments.bm1684x) || {};
+                    deployDialog.value = {
+                        key: m.key,
+                        name: m.name,
+                        file: d.file || '',
+                        quant: d.quant || 'f16',
+                        width: (d.input_size && d.input_size[0]) || 640,
+                        height: (d.input_size && d.input_size[1]) || 640,
+                        pixel_scale: d.pixel_scale !== undefined ? d.pixel_scale : 0.00392156862745098,
+                    };
+                }
+
+                async function saveDeploy() {
+                    const d = deployDialog.value;
+                    if (!d.file || !d.file.trim()) { showToast('请填写 bmodel 文件名', 'error'); return; }
+                    const w = parseInt(d.width, 10), h = parseInt(d.height, 10);
+                    if (!(w > 0) || !(h > 0)) { showToast('输入尺寸必须是正整数', 'error'); return; }
+                    if (!(d.pixel_scale > 0)) { showToast('pixel_scale 必须是正数', 'error'); return; }
+                    deploying.value = true;
+                    try {
+                        const res = await fetch(`/models/${d.key}/bmodel/bm1684x`, {
+                            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                file: d.file.trim(), quant: d.quant,
+                                input_size: [w, h], pixel_scale: d.pixel_scale,
+                            })
+                        });
+                        if (res.ok) { showToast('部署已保存'); deployDialog.value = null; loadModels(); }
+                        else { const err = await res.json(); showToast(err.error || '保存失败', 'error'); }
+                    } catch (e) { showToast('保存失败', 'error'); }
+                    finally { deploying.value = false; }
+                }
+
+                async function clearDeploy(m) {
+                    if (!confirm(`确定清除 "${m.name}" 的 BM1684X 部署？清除后该模型不会再下发到节点。`)) return;
+                    try {
+                        const res = await fetch(`/models/${m.key}/bmodel/bm1684x`, { method: 'DELETE' });
+                        if (res.ok) { showToast('部署已清除'); loadModels(); }
+                        else { const err = await res.json(); showToast(err.error || '清除失败', 'error'); }
+                    } catch (e) { showToast('清除失败', 'error'); }
                 }
 
                 function onUploadFileChange(e) {
@@ -301,7 +445,7 @@
                     loadModels();
                 });
 
-                return { models, uploadDialog, uploadName, uploading, editDialog, replaceDialog, replacing, toast, sidebar, doUpload, onUploadFileChange, openEdit, saveEdit, deleteModel, openReplace, doReplace, onReplaceFileChange, getClassesTooltip };
+                return { models, uploadDialog, uploadName, uploading, editDialog, replaceDialog, replacing, toast, sidebar, doUpload, onUploadFileChange, openEdit, saveEdit, deleteModel, openReplace, doReplace, onReplaceFileChange, getClassesTooltip, bmodelSupport, deployDialog, deploying, hasDeploy, openDeploy, saveDeploy, clearDeploy };
             }
         }).mount('#app');
     </script>

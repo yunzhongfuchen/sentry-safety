@@ -10,6 +10,8 @@ import math
 
 from backend.detection_registry import registry
 from backend.model_registry import model_registry, parse_model_metadata
+from backend.remote import bmodel_registry
+from backend.config import load_camera_configs, save_camera_configs
 
 router = APIRouter(tags=["safety"])
 
@@ -147,18 +149,46 @@ async def create_detection_type(data: dict):
 
 @router.delete("/detector/types/{dtype}")
 async def delete_detection_type(dtype: str, request: Request):
-    """删除检测类型（检查摄像头引用）"""
+    """删除检测类型（仅当没有摄像头“启用”该类型时才允许）"""
     if registry.get(dtype) is None:
         return JSONResponse({"error": f"Unknown detection type: {dtype}"}, status_code=404)
-    # 检查摄像头引用
+    # 仅“启用中”的引用算占用；只配置未启用的残留引用由 _purge_disabled_type_references 清理
     camera_manager = getattr(request.app.state, "camera_manager", None)
     if camera_manager is not None:
-        referencing_cameras = camera_manager.get_camera_ids_with_type(dtype)
-        if referencing_cameras:
-            cam_id = referencing_cameras[0]
-            return JSONResponse({"error": f"Type '{dtype}' is referenced by camera '{cam_id}'"}, status_code=409)
+        enabled = camera_manager.get_camera_ids_with_type(dtype, enabled_only=True)
+        if enabled:
+            return JSONResponse(
+                {"error": f"Type '{dtype}' is enabled on camera '{enabled[0]}'"},
+                status_code=409)
+        if camera_manager.get_camera_ids_with_type(dtype):
+            _purge_disabled_type_references(dtype, camera_manager)
     registry.delete_type(dtype)
     return {"success": True, "dtype": dtype}
+
+
+def _purge_disabled_type_references(dtype: str, camera_manager) -> None:
+    """清理「已配置但未启用」的残留引用（启用中的引用由调用方提前 409 拦截）。
+
+    与前端 used_by_cameras 口径一致（只统计启用中的相机）：算法删除时若相机配置里
+    只剩禁用的悬空引用，一并从运行时与 cameras.json 移除，避免「没有任何摄像头在用
+    却报被占用」。
+    """
+    try:
+        camera_manager.remove_type_from_all_cameras(dtype)
+    except Exception:
+        return
+    try:
+        cameras = load_camera_configs()
+        changed = False
+        for cam in cameras:
+            algos = cam.get("algorithms")
+            if isinstance(algos, dict) and dtype in algos:
+                algos.pop(dtype, None)
+                changed = True
+        if changed:
+            save_camera_configs(cameras)
+    except Exception:
+        pass
 
 
 @router.post("/detector/types/{dtype}/model")
@@ -274,15 +304,56 @@ async def test_alert(camera_id: str, data: dict, request: Request):
 
 # ---------- 模型管理 ----------
 
+def _bmodel_ui_enabled(request: Request) -> bool:
+    """是否展示/允许编辑「BM1684X 部署」。
+
+    两个条件任一成立即为真：远程节点模式已启用，或本机已存在部署映射。
+    Windows 本地推理（既无 workers.json 也无 bmodels.json）→ False，
+    模型管理页与旧版完全一致（见 docs/superpowers/notes/2026-10-09-*）。
+    """
+    remote_manager = getattr(request.app.state, "remote_manager", None)
+    remote_enabled = bool(remote_manager is not None
+                          and getattr(remote_manager, "enabled", False))
+    return remote_enabled or bmodel_registry.has_deployments()
+
+
 @router.get("/models")
-async def list_model_entries():
-    """模型列表（含被引用算法数）"""
+async def list_model_entries(request: Request):
+    """模型列表（含被引用算法数、bmodel 部署映射）"""
     counts = registry.get_model_usage_counts()
     models = []
     for m in model_registry.to_api_list():
         m["used_by"] = counts.get(m["key"], 0)
+        m["deployments"] = bmodel_registry.deployments_for(m["key"])
         models.append(m)
-    return {"models": models}
+    return {"models": models, "bmodel_support": _bmodel_ui_enabled(request)}
+
+
+@router.put("/models/{key}/bmodel/{chip}")
+async def set_model_bmodel(key: str, chip: str, data: dict):
+    """新增/修改某逻辑模型的芯片部署（bmodels.json）"""
+    if model_registry.get(key) is None:
+        return JSONResponse({"error": f"Unknown model: {key}"}, status_code=404)
+    if chip not in bmodel_registry.KNOWN_CHIPS:
+        return JSONResponse({"error": f"Unsupported chip: {chip}"}, status_code=400)
+    try:
+        bmodel_registry.set_deployment(key, chip, data)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"success": True, "key": key,
+            "deployments": bmodel_registry.deployments_for(key)}
+
+
+@router.delete("/models/{key}/bmodel/{chip}")
+async def delete_model_bmodel(key: str, chip: str):
+    """删除某逻辑模型的芯片部署"""
+    if model_registry.get(key) is None:
+        return JSONResponse({"error": f"Unknown model: {key}"}, status_code=404)
+    if not bmodel_registry.delete_deployment(key, chip):
+        return JSONResponse({"error": f"No {chip} deployment for model: {key}"},
+                            status_code=404)
+    return {"success": True, "key": key,
+            "deployments": bmodel_registry.deployments_for(key)}
 
 
 @router.post("/models/upload")
@@ -329,6 +400,7 @@ async def delete_model_entry(key: str):
     if key in registry.get_model_keys_in_use():
         return JSONResponse({"error": f"Model '{key}' is referenced by algorithms"}, status_code=409)
     model_registry.delete_model(key)
+    bmodel_registry.drop_model(key)   # 一并清掉部署映射，避免悬空
     return {"success": True, "key": key}
 
 
@@ -452,10 +524,13 @@ async def delete_algorithm(key: str, request: Request):
         return JSONResponse({"error": f"Unknown algorithm: {key}"}, status_code=404)
     camera_manager = getattr(request.app.state, "camera_manager", None)
     if camera_manager is not None:
-        referencing = camera_manager.get_camera_ids_with_type(key)
-        if referencing:
+        # 只有“启用中”的引用才算占用（与列表页 used_by_cameras 口径一致）
+        enabled = camera_manager.get_camera_ids_with_type(key, enabled_only=True)
+        if enabled:
             return JSONResponse(
-                {"error": f"Algorithm '{key}' is referenced by camera '{referencing[0]}'"},
+                {"error": f"Algorithm '{key}' is enabled on camera '{enabled[0]}'"},
                 status_code=409)
+        if camera_manager.get_camera_ids_with_type(key):
+            _purge_disabled_type_references(key, camera_manager)
     registry.delete_type(key)
     return {"success": True, "key": key}

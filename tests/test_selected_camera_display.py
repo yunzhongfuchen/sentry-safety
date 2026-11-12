@@ -472,3 +472,180 @@ def test_display_loop_draws_timestamp_only_when_enabled():
             display._display_loop()
             assert mock_draw.call_count == 0
 
+
+class _StubRemoteDetector:
+    def __init__(self, remote=True, types=("fire",), lease=5.0):
+        self._remote = remote
+        self._types = set(types)
+        self._display_lease = lease
+        self.submitted = []
+        self.callback = None
+
+    def is_remote(self, cid):
+        return self._remote
+
+    def remote_types_for(self, cid):
+        return set(self._types)
+
+    def submit_display_detect(self, camera_id, dtypes, callback):
+        self.submitted.append((camera_id, list(dtypes)))
+        self.callback = callback
+        return "rid-1"
+
+
+def _display():
+    camera_manager = MagicMock()
+    stream_server = MagicMock()
+    return SelectedCameraDisplay(camera_manager, stream_server, device="cpu"), stream_server
+
+
+def test_remote_display_tick_filters_to_worker_types():
+    display, _ = _display()
+    rd = _StubRemoteDetector(types=("fire", "smoke"))
+    display._selected_camera_id = "cam_01"
+    display._active_session_id = 3
+    display._remote_display_deadline = 0.0
+
+    display._remote_display_tick(rd, "cam_01", ["fire", "uniform"])
+
+    assert rd.submitted == [("cam_01", ["fire"])]  # uniform 未下发到 worker，被过滤
+    assert display._remote_display_rid == "rid-1"
+    assert display._remote_display_deadline > time.time()
+
+
+def test_remote_display_tick_skips_while_inflight():
+    display, _ = _display()
+    rd = _StubRemoteDetector()
+    display._selected_camera_id = "cam_01"
+    display._remote_display_deadline = time.time() + 100
+    display._remote_display_rid = "inflight"
+
+    display._remote_display_tick(rd, "cam_01", ["fire"])
+
+    assert rd.submitted == []
+    assert display._remote_display_rid == "inflight"
+
+
+def test_remote_display_tick_clears_overlay_when_no_remote_types():
+    display, _ = _display()
+    rd = _StubRemoteDetector(types=("sleep",))
+    display._selected_camera_id = "cam_01"
+    display._last_detection_results = {"fire": {"boxes": [[1, 1, 2, 2]]}}
+    display._last_detection_size = (100, 100)
+    display._overlay_expires_at = 123.0
+
+    display._remote_display_tick(rd, "cam_01", ["fire"])
+
+    assert rd.submitted == []
+    assert display._last_detection_results == {}
+    assert display._last_detection_size is None
+    assert display._overlay_expires_at == 0.0
+
+
+def test_on_remote_display_results_updates_overlay_for_current_session():
+    display, _ = _display()
+    display._selected_camera_id = "cam_01"
+    display._active_session_id = 2
+    display._display_types = {"fire": True, "smoke": False}
+    results = {
+        "fire": {"detected": True, "boxes": [[1, 2, 3, 4]], "scores": [0.9]},
+        "smoke": {"detected": True, "boxes": [[5, 6, 7, 8]], "scores": [0.8]},
+    }
+
+    display._on_remote_display_results(2, "cam_01", results, (1280, 720))
+
+    assert set(display._last_detection_results) == {"fire"}  # smoke 开关关闭被过滤
+    assert display._last_detection_size == (1280, 720)
+    assert display._overlay_expires_at > time.time()
+    assert display._remote_display_rid is None
+
+
+def test_on_remote_display_results_ignores_stale_session():
+    display, _ = _display()
+    display._selected_camera_id = "cam_01"
+    display._active_session_id = 5
+    display._last_detection_results = {}
+
+    display._on_remote_display_results(4, "cam_01", {"fire": {"boxes": [[1, 1, 2, 2]]}}, (10, 10))
+
+    assert display._last_detection_results == {}
+
+
+def test_scale_results_to_frame_rescales_boxes_and_subjects():
+    results = {
+        "fire": {"detected": True, "boxes": [[0, 0, 100, 50]], "scores": [0.9]},
+        "sleep": {"subjects": [{"box": [10, 10, 20, 20],
+                                "keypoints": [[5, 5, 0.9], [6, 6, 0.8]]}]},
+    }
+
+    out = SelectedCameraDisplay._scale_results_to_frame(results, (200, 100), (400, 200))
+
+    assert out["fire"]["boxes"] == [[0, 0, 200, 100]]
+    assert out["sleep"]["subjects"][0]["box"] == [20, 20, 40, 40]
+    assert out["sleep"]["subjects"][0]["keypoints"] == [[10, 10, 0.9], [12, 12, 0.8]]
+    # 原结果不被就地修改
+    assert results["fire"]["boxes"] == [[0, 0, 100, 50]]
+
+
+def test_scale_results_to_frame_noop_when_size_matches_or_missing():
+    results = {"fire": {"boxes": [[1, 2, 3, 4]], "scores": [0.5]}}
+    assert SelectedCameraDisplay._scale_results_to_frame(results, (100, 100), (100, 100)) is results
+    assert SelectedCameraDisplay._scale_results_to_frame(results, None, (100, 100)) is results
+    assert SelectedCameraDisplay._scale_results_to_frame(results, (100, 100), None) is results
+
+
+def test_detect_loop_uses_remote_results_for_overlay():
+    """远端相机：_detect_loop 走 worker 推理，回传结果落到主画面叠加缓存。"""
+    display, _ = _display()
+    rd = _StubRemoteDetector(types=("fire",))
+    display.set_remote_detector(rd)
+    display._selected_camera_id = "cam_01"
+    display._display_types = {"fire": True}
+    display._latest_frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    display._running = True
+
+    def stop_after_one(*args, **kwargs):
+        display._running = False
+
+    with patch("backend.main_multi.time.sleep", side_effect=stop_after_one):
+        display._detect_loop()
+
+    assert rd.submitted == [("cam_01", ["fire"])]
+    # 模拟 worker 回传：结果写入叠加缓存，供显示线程画框
+    rd.callback("cam_01", {"fire": {"detected": True, "boxes": [[1, 2, 3, 4]], "scores": [0.9]}}, (8, 8))
+    assert display._last_detection_results["fire"]["boxes"] == [[1, 2, 3, 4]]
+    assert display._last_detection_size == (8, 8)
+
+
+@patch("backend.main_multi.MultiDetector._annotate_frame")
+def test_display_loop_scales_remote_boxes_to_display_frame(mock_annotate):
+    """远端推理帧尺寸与显示帧不同时，叠加框必须按比例缩放到显示帧坐标。"""
+    camera_manager = MagicMock()
+    state = MagicMock()
+    state.config.width = None
+    state.config.height = None
+    camera_manager._cameras = {"cam_01": state}
+    stream_server = MagicMock()
+
+    display = SelectedCameraDisplay(camera_manager, stream_server, device="cpu")
+    raw = np.zeros((180, 320, 3), dtype=np.uint8)
+    display._selected_camera_id = "cam_01"
+    display._latest_frame = raw
+    display._display_types = {"fire": True}
+    display._last_detection_results = {
+        "fire": {"detected": True, "boxes": [[10, 10, 20, 20]], "scores": [0.9]}
+    }
+    display._last_detection_size = (160, 90)
+    display._running = True
+    mock_annotate.return_value = raw
+
+    def stop_after_first_update(*args, **kwargs):
+        display._running = False
+
+    stream_server.update_frame.side_effect = stop_after_first_update
+
+    display._display_loop()
+
+    drawn = mock_annotate.call_args.args[1]
+    assert drawn["fire"]["boxes"] == [[20, 20, 40, 40]]
+

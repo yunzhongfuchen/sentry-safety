@@ -128,9 +128,9 @@ def get_default_global_settings() -> dict:
         ddt = {"fire": True, "smoke": True, "uniform": True, "mask": True, "cigarette": True, "sleep": True}
     return {
         "vlm_max_concurrent": 3,
-        "vlm_inspection_interval": 30,
+        "vlm_inspection_interval": 0,
         "max_records": 100000,
-        "max_storage_mb": 500,
+        "max_storage_mb": 5000,
         "memory_threshold_percent": 80,
         "emergency_cleanup_ratio": 0.2,
         "snapshot_quality": 70,
@@ -145,10 +145,19 @@ def get_default_global_settings() -> dict:
         "display_detection_types": ddt,
         "display_detection_interval": 1.0,
         "save_image_timestamp": True,
-        # 报警推送：webhook 接收地址，空字符串表示不推送
-        "alarm_push_webhook_url": "",
-        # 群机器人推送卡片列表：[{platform, name, webhook_url, secret, base_url, all_types, types}]
-        # platform: dingtalk | feishu；all_types=True 推送全部检测类型（含以后新增）
+        # 卡流自愈：相机累计 stream_recover_timeout_s 无新帧时，调用平台播放接口
+        # {stream_recover_url}/v1/camera/play/{camera_id} 重新触发上游起播，按 retry_s 重试
+        "stream_recover_enabled": True,
+        "stream_recover_url": "http://192.168.4.16:5004",
+        # 平台接口的 Authorization 令牌（明文 JWT），空则不带鉴权头
+        "stream_recover_token": "",
+        "stream_recover_timeout_s": 90,
+        "stream_recover_retry_s": 60,
+        "stream_recover_fail_threshold": 3,
+        "stream_recover_max_backoff_s": 600,
+        # 推送卡片列表：[{platform, name, webhook_url, secret, base_url, all_types, types}]
+        # platform: dingtalk | feishu | webhook；all_types=True 推送全部检测类型（含以后新增）
+        # webhook 平台（自定义 Webhook）只用 name/webhook_url/all_types/types，报文为通用信封协议
         "push_channels": [],
         # 钉钉推送卡片列表（旧键，兼容用；与新键并存时以 push_channels 为准）
         "dingtalk_channels": [],
@@ -167,9 +176,9 @@ try:
 except Exception:
     DEFAULT_GLOBAL_SETTINGS = {
         "vlm_max_concurrent": 3,
-        "vlm_inspection_interval": 30,
+        "vlm_inspection_interval": 0,
         "max_records": 100000,
-        "max_storage_mb": 500,
+        "max_storage_mb": 5000,
         "memory_threshold_percent": 80,
         "emergency_cleanup_ratio": 0.2,
         "snapshot_quality": 70,
@@ -183,7 +192,13 @@ except Exception:
         "display_detection_types": {"fire": True, "smoke": True, "uniform": True, "mask": True, "cigarette": True, "sleep": True},
         "display_detection_interval": 1.0,
         "save_image_timestamp": True,
-        "alarm_push_webhook_url": "",
+        "stream_recover_enabled": True,
+        "stream_recover_url": "http://192.168.4.16:5004",
+        "stream_recover_token": "",
+        "stream_recover_timeout_s": 90,
+        "stream_recover_retry_s": 60,
+        "stream_recover_fail_threshold": 3,
+        "stream_recover_max_backoff_s": 600,
         "push_channels": [],
         "dingtalk_channels": [],
         "dingtalk_webhook_url": "",
@@ -483,6 +498,33 @@ def _migrate_camera_entry(item: dict) -> dict:
     return item
 
 
+SOURCE_HOST_REWRITES = {"218.88.34.194:81": "192.168.6.2:81"}
+
+
+def _source_host_rewrites() -> Dict[str, str]:
+    """源地址重写表；环境变量 CAMERA_SOURCE_REWRITE（"from=to,from2=to2"）优先。"""
+    raw = os.getenv("CAMERA_SOURCE_REWRITE", "").strip()
+    if not raw:
+        return dict(SOURCE_HOST_REWRITES)
+    mapping = {}
+    for item in raw.split(","):
+        if "=" in item:
+            old, new = item.split("=", 1)
+            if old.strip() and new.strip():
+                mapping[old.strip()] = new.strip()
+    return mapping
+
+
+def normalize_source_url(source: Any) -> Any:
+    """把摄像头源地址中的公网网关重写成主机内网可达地址（非字符串原样返回）。"""
+    if not isinstance(source, str) or not source:
+        return source
+    for old, new in _source_host_rewrites().items():
+        if old in source:
+            source = source.replace(old, new)
+    return source
+
+
 def load_camera_configs() -> List[Dict[str, Any]]:
     """加载摄像头配置（cameras.json），支持旧格式自动迁移"""
     if not CAMERAS_CONFIG_FILE.exists():
@@ -517,6 +559,12 @@ def load_camera_configs() -> List[Dict[str, Any]]:
         # 确保新字段存在
         cam.setdefault("source_type", "auto")
 
+        # 公网网关地址归一化为内网可达地址（主机无回环 NAT，公网地址必然连不上）
+        fixed_source = normalize_source_url(cam.get("source"))
+        if fixed_source != cam.get("source"):
+            cam["source"] = fixed_source
+            migrated = True
+
     if migrated:
         save_camera_configs(cameras)
 
@@ -524,11 +572,16 @@ def load_camera_configs() -> List[Dict[str, Any]]:
 
 
 def save_camera_configs(cameras: List[Dict[str, Any]]) -> bool:
-    """保存摄像头配置到 cameras.json"""
+    """保存摄像头配置到 cameras.json（写入前归一化源地址，避免把公网网关写回）"""
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for cam in cameras:
+            item = dict(cam)
+            item["source"] = normalize_source_url(item.get("source"))
+            rows.append(item)
         with open(CAMERAS_CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"cameras": cameras}, f, ensure_ascii=False, indent=2)
+            json.dump({"cameras": rows}, f, ensure_ascii=False, indent=2)
         return True
     except Exception:
         return False

@@ -339,7 +339,7 @@
                 <div class="glass-card video-card">
                     <div class="video-header">
                         <div class="video-title">
-                            <span :class="['status-dot', mainCameraStatus === 'connected' ? 'online' : 'offline']"></span>
+                            <span :class="['status-dot', mainCameraOnline ? 'online' : 'offline']"></span>
                             {{ mainCameraName }}
                         </div>
                         <span v-if="mainAlertType" class="type-badge" :style="typeBadgeStyle(mainAlertType)">
@@ -393,7 +393,7 @@
                              :class="['cam-item', cam.camera_id === mainCameraId ? 'active' : '']"
                              @click="selectCamera(cam.camera_id)">
                             <div class="cam-row">
-                                <span :class="['status-dot', cam.status === 'connected' ? 'online' : 'offline']"></span>
+                                <span :class="['status-dot', (cam.online !== undefined ? !!cam.online : cam.status === 'connected') ? 'online' : 'offline']"></span>
                                 <span class="cam-name">{{ cam.name || cam.camera_id }}</span>
                             </div>
                             <div class="cam-types">
@@ -451,12 +451,14 @@
                 let refreshTimer = null;
                 let utcTimer = null;
 
+                const camOnline = (c) => (c && c.online !== undefined) ? !!c.online : (c && c.status === 'connected');
                 const mainCameraId = computed(() => cameraOrder.value[0] || null);
                 const mainCameraObj = computed(() => cameras.value.find(c => c.camera_id === mainCameraId.value));
                 const mainCameraName = computed(() => mainCameraObj.value?.name || mainCameraId.value || '未选择');
                 const mainCameraStatus = computed(() => mainCameraObj.value?.status || 'idle');
+                const mainCameraOnline = computed(() => camOnline(mainCameraObj.value));
 
-                const onlineCount = computed(() => cameras.value.filter(c => c.status === 'connected').length);
+                const onlineCount = computed(() => cameras.value.filter(camOnline).length);
                 const alertCount = computed(() => recentAlerts.value.filter(a =>
                     a.level === 'small_model_alarm' || a.level === 'vlm_alarm' || a.level === 'P0'
                 ).length);
@@ -626,7 +628,7 @@
 
                 return {
                     sidebar, cameras, recentAlerts, displayTypes, displayInterval, detectionTypes, streamVisible, utcTime,
-                    mainCameraId, mainCameraName, mainCameraStatus, mainAlertType,
+                    mainCameraId, mainCameraName, mainCameraStatus, mainCameraOnline, mainAlertType,
                     onlineCount, alertCount,
                     getTypeLabel, getLevelLabel, getStatusText, typeBadgeStyle,
                     toggleSettingsNav, selectCamera, onVideoError, toggleDisplayType, saveDisplayConfig

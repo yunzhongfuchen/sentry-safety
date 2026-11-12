@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 MAX_VLM_REVIEW_FRAMES = 5
 
+REMOTE_OFFLINE_PROBE_BASE_S = 15.0
+REMOTE_OFFLINE_PROBE_MAX_S = 300.0
+
 # CJK 字体候选路径（Windows 开发机 / Linux 部署环境）
 _CJK_FONT_CANDIDATES = [
     "C:/Windows/Fonts/msyh.ttc",
@@ -98,6 +101,9 @@ class TypeSchedule:
     last_sample_time: float = 0.0
     last_sample_seq: int = -1
     task_regions: List[np.ndarray] = None
+    # 静态过滤基准框：本轮首个采样帧的最高置信度框，后续帧统一按它裁剪，
+    # 避免检测框轻微抖动导致裁剪内容错位、静态过滤被击穿
+    ref_box: list = None
     sample_boxes: List[list] = None
 
     def is_due(self, now: float) -> bool:
@@ -354,6 +360,17 @@ class MultiDetector:
         self._static_regions: Dict[str, Dict[str, List[np.ndarray]]] = {}
         self._lock = threading.RLock()
         self._running = False
+        self.remote_detector = None
+        # 远程相机采样网格：camera_id -> 下次允许发起请求的时刻
+        self._remote_grid: Dict[str, float] = {}
+        self._remote_offline_fails: Dict[str, int] = {}
+        _gs = {}
+        try:
+            _gs = config.load_global_settings() or {}
+        except Exception:
+            _gs = {}
+        self._remote_offline_probe_base_s = float(_gs.get("remote_offline_probe_base_s", REMOTE_OFFLINE_PROBE_BASE_S))
+        self._remote_offline_probe_max_s = float(_gs.get("remote_offline_probe_max_s", REMOTE_OFFLINE_PROBE_MAX_S))
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -370,6 +387,83 @@ class MultiDetector:
         self._running = False
         self.strategy.stop()
         logger.info("MultiDetector stopped")
+
+    def set_remote_detector(self, remote_detector) -> None:
+        """注入远端检测适配器；为 None 时行为与本地一致"""
+        self.remote_detector = remote_detector
+
+    @staticmethod
+    def _remote_grid_step(schedules) -> float:
+        """本路采样网格步长 = 启用类型里最小的「到期间隔」。
+
+        取 min(interval, verification_frame_interval)：既覆盖常规周期，也保证复核帧
+        （默认间隔 1s）能在网格内被触发；同刻到期的多个类型合并进同一次请求。
+        """
+        steps = []
+        for s in (schedules or {}).values():
+            if s.externally_managed:
+                continue
+            steps.append(s.verification_frame_interval if s.sampling_active else s.interval)
+        if not steps:
+            return 0.5
+        return max(0.2, min(steps))
+
+    def _remote_camera_online(self, camera_id: str) -> bool:
+        """远端相机是否在线。
+
+        远端相机主机侧不本地解码，存活信号来自 worker /health 上报的 frame_age_s
+        （见 camera_manager._compute_camera_online）。未知相机按在线处理，避免误节流。
+        """
+        cm = self.camera_manager
+        if cm is None:
+            return True
+        try:
+            status = cm.get_camera_status(camera_id)
+        except Exception:
+            return True
+        if not status:
+            return True
+        return bool(status.get("online", True))
+
+    def _process_remote_camera(self, camera_id: str) -> None:
+        """远程相机：按「每路采样网格」判定到期类型，一次请求覆盖本刻所有到期类型。
+
+        网格化（而非每个类型各自随时发起）的意义：把属于同一采样窗的类型合并到一次
+        请求，worker 侧只需打开一个连接窗口，避免连接碎片化导致主码流常连占满带宽。
+        """
+        now = time.time()
+        online = self._remote_camera_online(camera_id)
+        with self._lock:
+            grid = getattr(self, "_remote_grid", None)
+            if grid is None:
+                grid = self._remote_grid = {}
+            if now < grid.get(camera_id, 0.0):
+                return
+            schedules = self._schedules.get(camera_id, {}) or {}
+            step = self._remote_grid_step(schedules)
+            offline_fails = getattr(self, "_remote_offline_fails", None)
+            if offline_fails is None:
+                offline_fails = self._remote_offline_fails = {}
+            if online:
+                offline_fails.pop(camera_id, None)
+            else:
+                fails = offline_fails.get(camera_id, 0) + 1
+                offline_fails[camera_id] = fails
+                base = getattr(self, "_remote_offline_probe_base_s", REMOTE_OFFLINE_PROBE_BASE_S)
+                cap = getattr(self, "_remote_offline_probe_max_s", REMOTE_OFFLINE_PROBE_MAX_S)
+                step = max(step, min(base * (2 ** (fails - 1)), cap))
+            due_types = [d for d, s in schedules.items()
+                         if not s.externally_managed
+                         and s.is_due(now)
+                         and not self._is_in_cooldown_unlocked(camera_id, d, now)]
+            due_types = [d for d in due_types if not self.remote_detector.is_busy(camera_id, d)]
+            grid[camera_id] = now + step
+        if not due_types:
+            return
+        try:
+            self.remote_detector.submit_detect(camera_id, due_types)
+        except Exception as e:
+            logger.error(f"remote dispatch error for {camera_id}: {e}")
 
     # ------------------------------------------------------------------
     # 摄像头注册
@@ -521,6 +615,9 @@ class MultiDetector:
 
     def _process_camera(self, camera_id: str, core_id: int) -> None:
         """处理单个摄像头的检测循环（由策略线程调用）"""
+        if self.remote_detector is not None and self.remote_detector.is_remote(camera_id):
+            self._process_remote_camera(camera_id)
+            return
         frame = self.camera_manager.get_latest_frame(camera_id)
         if frame is None:
             return
@@ -632,6 +729,7 @@ class MultiDetector:
         schedule.sampled_frame_count = 0
         schedule.last_sample_time = 0.0
         schedule.task_regions = []
+        schedule.ref_box = None
         schedule.sample_boxes = []
         if self.camera_manager is not None:
             self.camera_manager.clear_detection_frames(camera_id, dtype)
@@ -651,7 +749,7 @@ class MultiDetector:
 
         if not detected or max_conf < schedule.threshold:
             if not detected and result.get("boxes"):
-                logger.warning(f"{camera_id} {dtype} has boxes but detected=False, resetting progress")
+                logger.debug(f"{camera_id} {dtype} has boxes but detected=False, resetting progress")
             elif detected and max_conf < schedule.threshold:
                 logger.info(f"{camera_id} {dtype} blocked by threshold: conf={max_conf:.2f} < threshold={schedule.threshold}")
             self._reset_detection_progress(camera_id, dtype, schedule)
@@ -662,7 +760,11 @@ class MultiDetector:
             schedule.sampling_active = True
             schedule.sampled_frame_count = 0
             schedule.task_regions = []
+            schedule.ref_box = None
             schedule.sample_boxes = []
+            grid = getattr(self, "_remote_grid", None)
+            if grid is not None:
+                grid.pop(camera_id, None)
 
         schedule.sampled_frame_count += 1
         schedule.last_sample_time = now
@@ -671,11 +773,14 @@ class MultiDetector:
             f"{schedule.verification_frame_count} conf={max_conf:.2f}"
         )
 
-        # 静态过滤只比较同一检测轮内的采样帧（取最高置信度框区域）
+        # 静态过滤只比较同一检测轮内的采样帧；统一按本轮首个命中框（基准框）
+        # 裁剪，固定相机下同一物理目标在各帧的绝对位置一致，内容天然对齐
         if schedule.static_filter and result.get("boxes"):
             scores = result.get("scores", [])
             best_idx = scores.index(max(scores)) if scores else 0
-            region = _extract_box_region(frame, result["boxes"][best_idx])
+            if schedule.ref_box is None:
+                schedule.ref_box = list(result["boxes"][best_idx][:4])
+            region = _extract_box_region(frame, schedule.ref_box)
             if region is not None:
                 schedule.task_regions.append(region)
 
@@ -730,6 +835,7 @@ class MultiDetector:
         schedule.sampled_frame_count = 0
         schedule.last_sample_time = 0.0
         schedule.task_regions = []
+        schedule.ref_box = None
         schedule.sample_boxes = []
         schedule.last_run = now
         schedule.consecutive_count += 1

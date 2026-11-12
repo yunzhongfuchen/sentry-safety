@@ -164,9 +164,15 @@ POST_PROCESSORS = {
 }
 
 
+DEFAULT_CONF_FLOOR = 0.25
+
+
 def compute_conf_floor(detection_types, model_path: str) -> float:
-    """该模型被引用的最低 conf：模型级与所有条件侧 conf 的最小值（与旧内联逻辑一致）"""
-    floor = 1.0
+    """该模型被引用的最低 conf：模型级与所有条件侧 conf 的最小值（与旧内联逻辑一致）
+
+    查不到任何引用时不能返回 1.0（那等于要求置信度饱和），返回 DEFAULT_CONF_FLOOR。
+    """
+    floor = None
     for dt in detection_types:
         td = registry.get(dt)
         if td is None:
@@ -175,15 +181,16 @@ def compute_conf_floor(detection_types, model_path: str) -> float:
                        for m in td.get("models", [])}
         for m in td.get("models", []):
             if m.get("model_path") == model_path:
-                floor = min(floor, m.get("model_confidence", 0.5))
+                floor = min(floor if floor is not None else 1.0,
+                            float(m.get("model_confidence", 0.5)))
         for g in (td.get("rule") or {}).get("groups", []):
             for c in g.get("conditions", []):
                 for sn in ("left", "right"):
                     s = c.get(sn)
                     if s and s.get("conf") is not None \
                             and path_by_key.get(s.get("model_key")) == model_path:
-                        floor = min(floor, s["conf"])
-    return floor
+                        floor = min(floor if floor is not None else 1.0, float(s["conf"]))
+    return DEFAULT_CONF_FLOOR if floor is None else floor
 
 
 class SafetyDetector:

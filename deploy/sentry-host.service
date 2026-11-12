@@ -1,0 +1,27 @@
+[Unit]
+Description=Sentry Safety detection host (multi-camera orchestrator + BM1684X dispatch)
+Documentation=file:///home/se8/sentry/README.md
+After=network-online.target
+Wants=network-online.target
+# 崩溃后无限重启：不因短时间内的连续失败而被 systemd 限流拦住
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=se8
+Group=se8
+WorkingDirectory=/home/se8/sentry
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/home/se8/opt/sentry-venv/bin/python backend/main_multi.py
+Restart=always
+RestartSec=5
+# 应用自身有优雅退出逻辑（保存 records / 关闭 worker 会话），给足收尾时间
+TimeoutStopSec=20
+KillMode=mixed
+LimitNOFILE=65535
+StandardOutput=append:/home/se8/sentry/logs/sentry-host.log
+StandardError=append:/home/se8/sentry/logs/sentry-host.log
+
+[Install]
+WantedBy=multi-user.target

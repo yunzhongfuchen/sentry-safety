@@ -1,0 +1,16 @@
+[Unit]
+Description=Sentry host NAT forwarding (BM1684X nodes -> simulator/camera networks)
+After=network-online.target
+Wants=network-online.target
+Before=sentry-host.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/home/se8/sentry/deploy/sentry-host-nat.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

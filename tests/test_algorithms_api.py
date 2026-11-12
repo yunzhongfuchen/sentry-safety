@@ -99,3 +99,53 @@ class TestListAlgorithms:
             algorithms = {a["key"]: a for a in resp.json()["algorithms"]}
             assert "alarm_description" in algorithms["fire"]
             assert algorithms["fire"]["alarm_description"] == "检测到明火"
+
+
+class TestDeleteAlgorithm:
+    def test_blocked_only_when_enabled(self, client):
+        """有摄像头”启用”该算法 → 409，不删除。"""
+        mock_reg = MagicMock()
+        mock_reg.get.return_value = {"label": "安全帽"}
+        client.app.state.camera_manager.get_camera_ids_with_type.side_effect = (
+            lambda dtype, enabled_only=False: ["cam1"] if enabled_only else ["cam1", "cam2"]
+        )
+        with patch("backend.safety_detection.api.registry", mock_reg):
+            resp = client.delete("/algorithms/helmet")
+        assert resp.status_code == 409
+        mock_reg.delete_type.assert_not_called()
+
+    def test_purges_disabled_references_then_deletes(self, client):
+        """仅剩”已配置但未启用”的引用 → 清理后删除（回归：不再误报被占用）。"""
+        mock_reg = MagicMock()
+        mock_reg.get.return_value = {"label": "安全帽"}
+        cm = client.app.state.camera_manager
+        cm.get_camera_ids_with_type.side_effect = (
+            lambda dtype, enabled_only=False: [] if enabled_only else ["cam1", "cam2"]
+        )
+        cams = [
+            {"camera_id": "cam1", "algorithms": {"helmet": {"enabled": False},
+                                                 "fire": {"enabled": True}}},
+            {"camera_id": "cam2", "algorithms": {"helmet": {"enabled": False}}},
+        ]
+        with patch("backend.safety_detection.api.registry", mock_reg), \
+             patch("backend.safety_detection.api.load_camera_configs", return_value=cams), \
+             patch("backend.safety_detection.api.save_camera_configs") as save:
+            resp = client.delete("/algorithms/helmet")
+        assert resp.status_code == 200
+        mock_reg.delete_type.assert_called_once_with("helmet")
+        cm.remove_type_from_all_cameras.assert_called_once_with("helmet")
+        saved = save.call_args[0][0]
+        assert all("helmet" not in c.get("algorithms", {}) for c in saved)
+        assert saved[0]["algorithms"]["fire"]["enabled"] is True  # 其它算法不受影响
+
+    def test_no_reference_skips_purge(self, client):
+        """完全没有引用 → 直接删除，不触碰相机配置文件。"""
+        mock_reg = MagicMock()
+        mock_reg.get.return_value = {"label": "安全帽"}
+        client.app.state.camera_manager.get_camera_ids_with_type.return_value = []
+        with patch("backend.safety_detection.api.registry", mock_reg), \
+             patch("backend.safety_detection.api.load_camera_configs") as load:
+            resp = client.delete("/algorithms/helmet")
+        assert resp.status_code == 200
+        load.assert_not_called()
+        mock_reg.delete_type.assert_called_once_with("helmet")

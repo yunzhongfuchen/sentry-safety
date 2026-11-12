@@ -443,7 +443,7 @@ def cleanup_orphan_images(data_dir: Path = DATA_DIR, max_age_seconds: float = 36
 
 def storage_cleanup_loop(
     max_records: int = 100,
-    max_storage_mb: float = 500.0,
+    max_storage_mb: float = 5000.0,
     memory_threshold_percent: float = 80.0,
     emergency_cleanup_ratio: float = 0.2,
     interval_seconds: float = 3600.0,

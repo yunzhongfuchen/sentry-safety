@@ -171,6 +171,58 @@ def test_slumped_face_visible_not_sleeping():
 
 
 # ---------------------------------------------------------------------------
+# analyze_sleep: 可见关键点证据门槛（关键点不够就不下结论）
+# ---------------------------------------------------------------------------
+
+def test_insufficient_keypoints_wide_box_not_judged():
+    """躯干关键点全丢、只剩头（框很宽 AR=2.0）→ 证据不足，不下结论"""
+    kp = np.zeros((17, 3))
+    for i in range(5):
+        kp[i] = [100, 90, 0.9]
+    info = analyze_sleep(kp, [0, 0, 300, 150])
+    assert info['is_sleeping'] is False
+    assert info['sleep_reason'] == 'insufficient_keypoints'
+    assert info['evidence_ok'] is False
+    assert set(info['missing_anchors']) == {'shoulder', 'hip'}
+    assert info['visible_kpts'] == 5
+
+
+def test_standing_wide_box_not_judged_as_lying():
+    """躯干竖直（肩在髋上方）但框很宽 → 不再按 AR>1.5 误判躺姿
+
+    旧逻辑只看 bbox 宽高比，侧身站立/张臂/抱箱子都会命中；新增躯干轴证据后排除。
+    """
+    kp = np.zeros((17, 3))
+    kp[0] = [150, 60, 0.9]
+    kp[5] = [100, 100, 0.9]
+    kp[6] = [200, 100, 0.9]
+    kp[11] = [105, 300, 0.9]
+    kp[12] = [195, 300, 0.9]
+    kp[7] = [60, 180, 0.9]      # 手臂张开，把框撑宽
+    kp[8] = [240, 180, 0.9]
+    info = analyze_sleep(kp, [50, 40, 300, 180])  # AR = 250/140 ≈ 1.79
+    assert info['is_sleeping'] is False
+    assert info['torso_angle'] >= 60
+    assert info['sleep_reason'] == 'none'
+
+
+def test_lying_detected_by_torso_axis():
+    """躯干轴接近水平（AR 只有 1.2，弯腿侧卧）→ 判躺姿，理由 lying (torso)"""
+    kp = np.zeros((17, 3))
+    kp[0] = [120, 80, 0.9]
+    kp[5] = [100, 100, 0.9]
+    kp[6] = [160, 120, 0.9]
+    kp[11] = [230, 105, 0.9]
+    kp[12] = [290, 125, 0.9]
+    info = analyze_sleep(kp, [80, 80, 320, 280])  # AR = 240/200 = 1.2
+    assert info['is_sleeping'] is True
+    assert info['sleep_reason'] == 'lying (torso)'
+    assert info['torso_angle'] <= 30.0
+    assert info['evidence_ok'] is True
+    assert info['visible_kpts'] == 5
+
+
+# ---------------------------------------------------------------------------
 # dedupe_subjects: 同一人重复框去重
 # ---------------------------------------------------------------------------
 
@@ -310,3 +362,18 @@ def test_tracker_two_persons_independent():
         clock.advance()
     assert outs[0]['sleeping'] is True
     assert outs[1]['sleeping'] is False
+
+
+def test_imports_without_ultralytics(monkeypatch):
+    """SE8 主机没有 ultralytics：本模块必须能独立导入。
+
+    否则远端 pose 的监控页预览会在 _stabilize_pose_results 处抛 ModuleNotFoundError
+    （主机只做规则/防抖判定，真正的姿态推理在 BM1684X 节点上）。
+    """
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "ultralytics", None)
+    mod = importlib.reload(importlib.import_module("safety_detection.sleep_detect"))
+    assert hasattr(mod, "SleepDisplayTracker")
+    assert hasattr(mod, "analyze_sleep")

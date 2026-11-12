@@ -311,7 +311,11 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                         time.sleep(0.01)
                         continue
                     self.wfile.write(b"--frame\r\n")
-                    self.wfile.write(b"Content-Type: image/jpeg\r\n\r\n")
+                    self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                    # 每个分片必须带 Content-Length：部分 FFmpeg/OpenCV 版本
+                    # （如 BM1684X 节点上的 sophon-opencv）在缺少该头时只能读到
+                    # 第一帧就报流中断，导致节点侧反复重连、帧率掉到 ~1fps。
+                    self.wfile.write(b"Content-Length: %d\r\n\r\n" % len(frame))
                     self.wfile.write(frame)
                     self.wfile.write(b"\r\n")
                     self.wfile.flush()

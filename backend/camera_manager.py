@@ -23,6 +23,39 @@ from decode_scheduler import DecodeScheduler
 
 logger = logging.getLogger(__name__)
 
+ONLINE_FRAME_MAX_AGE_S = 5.0          # 本地解码：最近一帧超过该秒数视为离线
+REMOTE_ONLINE_FRAME_MAX_AGE_S = float(os.environ.get("SENTRY_REMOTE_ONLINE_MAX_AGE_S", "60"))  # 远端：frame_age_s 阈值
+_REMOTE_HEALTH_PROVIDER = None
+
+
+def set_remote_health_provider(provider) -> None:
+    """注入远端相机存活查询：provider(camera_id) ->
+    {"connected": bool, "frame_age_s": float|None} 或 None（未启用远端/节点不可达）。"""
+    global _REMOTE_HEALTH_PROVIDER
+    _REMOTE_HEALTH_PROVIDER = provider
+
+
+def _compute_camera_online(state) -> Tuple[bool, Optional[float]]:
+    """返回 (是否真实在线, 最近一帧距今秒数)。
+
+    本地解码的相机看 last_frame_time；远端托管（本地挂起）的相机看 worker
+    /health 上报的 frame_age_s。没有可用信号时一律判为离线，避免"假在线"。
+    """
+    if state.local_decode_suspended:
+        provider = _REMOTE_HEALTH_PROVIDER
+        if provider is None:
+            return (False, None)
+        info = provider(state.config.camera_id)
+        if not info:
+            return (False, None)
+        age = info.get("frame_age_s")
+        # ondemand 采集下 worker 的 connected 不代表取到帧（空闲即断开），以最近一帧时间为准
+        online = age is not None and age <= REMOTE_ONLINE_FRAME_MAX_AGE_S
+        return (online, age)
+    ago = (time.time() - state.last_frame_time) if state.last_frame_time else None
+    online = bool(state.running) and ago is not None and ago <= ONLINE_FRAME_MAX_AGE_S
+    return (online, ago)
+
 
 class CameraStatus(Enum):
     """摄像头状态"""
@@ -97,6 +130,10 @@ class CameraState:
     reader_error_count: int = 0
     # 下次允许重连的时间戳（指数退避节奏；0 = 立即可重连）
     next_reopen_time: float = 0.0
+    # local decode suspended flag (remote worker owns inference for this camera)
+    local_decode_suspended: bool = False
+    # 切换视频源的过渡期截止时间：期间协调线程不得插手启停（避免读到旧源）
+    transition_until: float = 0.0
 
     def get_avg_fps(self) -> float:
         """计算平均FPS"""
@@ -214,6 +251,71 @@ class CameraManager:
             logger.info(f"Camera {camera_id} stopped")
             return True
 
+    def set_local_decode(self, camera_id: str, enabled: bool) -> bool:
+        """挂起/恢复主机本地解码（不改变摄像头的启用状态）。
+
+        远端 worker 接管推理的相机不需要主机常驻解码：挂起时停止 reader 线程并释放
+        cap，但保留 config.enabled 与最近一帧缓存，状态仍显示为已连接。
+        """
+        with self._lock:
+            state = self._cameras.get(camera_id)
+        if state is None:
+            return False
+
+        if enabled:
+            if self.is_local_decode_transitioning(camera_id):
+                return False
+            state.local_decode_suspended = False
+            if state.config.enabled and not state.running:
+                return self.start_camera(camera_id)
+            return True
+
+        if state.local_decode_suspended:
+            return True
+        state.local_decode_suspended = True
+        self._suspend_local_decode(camera_id)
+        return True
+
+    def _suspend_local_decode(self, camera_id: str) -> None:
+        """停止 reader 线程并释放 cap，保留启用状态与状态显示（用于远端相机）"""
+        with self._lock:
+            state = self._cameras.get(camera_id)
+            if state is None:
+                return
+            state.running = False
+
+        self._stop_reader_thread(camera_id)
+        # 给 DecodeScheduler worker 留出时间完成当前任务后再释放 cap
+        time.sleep(0.15)
+
+        with self._lock:
+            state = self._cameras.get(camera_id)
+            if state is None:
+                return
+            with state.lock:
+                if state.cap:
+                    state.cap.release()
+                    state.cap = None
+            state.decode_queued = False
+
+        logger.info(f"Camera {camera_id} local decode suspended")
+
+    def is_local_decode_transitioning(self, camera_id: str) -> bool:
+        """是否处于切换视频源的过渡期（协调线程此时不应插手启停）"""
+        with self._lock:
+            state = self._cameras.get(camera_id)
+        if state is None:
+            return False
+        return state.transition_until > time.time()
+
+    def is_local_decode_active(self, camera_id: str) -> bool:
+        """主机当前是否正在为该相机本地解码"""
+        with self._lock:
+            state = self._cameras.get(camera_id)
+        if state is None:
+            return False
+        return bool(state.running and not state.local_decode_suspended)
+
     def _ensure_reader_thread(self, camera_id: str):
         """启动该摄像头的独立帧读取线程（幂等）"""
         with self._lock:
@@ -258,6 +360,40 @@ class CameraManager:
                 self._cameras[camera_id].reader_thread = None
 
     def _reader_loop(self, camera_id: str):
+        """reader 线程入口：内部循环抛出任何意外异常（如退避计算溢出）时
+        只记录日志并重新进入循环，保证读帧/重连线程永不静默死亡。"""
+        while True:
+            try:
+                self._reader_loop_inner(camera_id)
+                return
+            except Exception as e:
+                logger.error(
+                    f"Camera {camera_id} reader loop crashed unexpectedly, restarting: {e}",
+                    exc_info=True,
+                )
+                time.sleep(0.5)
+
+    def _reader_interval(self, camera_id: str) -> float:
+        """reader 线程的读帧间隔：主画面 25 FPS，其余 1 FPS。
+
+        cap.read() 每一帧都要完整解码，2560x1440 H265 全速解码实测约 1.2 核/路；
+        按 1 FPS 读取同一路实测只要 0.06 核/路。非主画面本来也只需要 1 FPS
+        （DecodeScheduler._BACKGROUND_CAMERA_INTERVAL），没必要全速解码。
+        """
+        main_camera = getattr(self.decode_scheduler, "_main_camera", None)
+        if camera_id == main_camera:
+            return 1.0 / 25.0
+        return 1.0
+
+    def _pace_reader(self, camera_id: str, state) -> None:
+        """按目标间隔休眠，摄像头停止时快速退出。"""
+        deadline = time.time() + self._reader_interval(camera_id)
+        while time.time() < deadline:
+            if state.reader_stop.is_set() or not state.running:
+                return
+            time.sleep(0.02)
+
+    def _reader_loop_inner(self, camera_id: str):
         """独立帧读取线程：持续从 cap 读取最新帧，丢弃旧帧。
 
         把网络 I/O 从 DecodeScheduler 的共享 worker 中剥离，避免多路 RTSP
@@ -293,11 +429,12 @@ class CameraManager:
                 ret, frame = False, None
 
             if not ret or frame is None:
+                time.sleep(0.05)
                 with state.lock:
                     state.reader_error_count += 1
                 # 错误过多时释放 cap 置 None，交给上方 cap=None 分支按退避节奏重连，
                 # 避免在此直接 reopen 绕过退避形成重连风暴
-                if state.reader_error_count > 30:
+                if state.reader_error_count > 100:
                     logger.warning(f"Camera {camera_id} reader too many errors, will reconnect with backoff")
                     with state.lock:
                         state.reader_error_count = 0
@@ -324,6 +461,9 @@ class CameraManager:
                         q.put_nowait(frame)
                     except (queue.Empty, queue.Full):
                         pass
+
+            # 限速读取：避免以源帧率（25 FPS）全量解码，具体收益见 _reader_interval
+            self._pace_reader(camera_id, state)
 
     def start_all(self):
         """启动所有已启用的摄像头"""
@@ -454,8 +594,14 @@ class CameraManager:
 
             # 状态修正：cap 已打开但还没读到第一帧时，实际仍是连接中
             actual_status = state.status.value
-            if state.status == CameraStatus.CONNECTED and state.current_frame is None:
+            if state.local_decode_suspended:
+                # 远端托管的相机主机不本地解码，连接状态由 worker 侧维护；
+                # 不再用本地帧做「连接中」修正，否则重启后永远显示 connecting
+                actual_status = CameraStatus.CONNECTED.value
+            elif state.status == CameraStatus.CONNECTED and state.current_frame is None:
                 actual_status = CameraStatus.CONNECTING.value
+
+            online, last_ago = _compute_camera_online(state)
 
             return {
                 "camera_id": camera_id,
@@ -470,6 +616,9 @@ class CameraManager:
                 "error_count": state.error_count,
                 "reconnect_attempts": state.reconnect_attempts,
                 "decoder_backend": decoder_backend,
+                "local_decode": not state.local_decode_suspended,
+                "online": online,
+                "last_frame_ago": (None if last_ago is None else round(last_ago, 2)),
             }
     
     def get_all_status(self) -> List[dict]:
@@ -491,6 +640,8 @@ class CameraManager:
                 return False
             state = self._cameras[camera_id]
             was_running = state.running
+            # 标记过渡期：协调线程在这段时间内不要重新启动本地解码
+            state.transition_until = time.time() + 5.0
 
         # 在锁外停止摄像头，避免 stop_camera 的 join 与旧线程抢锁
         self.stop_camera(camera_id)
@@ -505,6 +656,9 @@ class CameraManager:
 
         if was_running:
             self.start_camera(camera_id)
+        with self._lock:
+            if camera_id in self._cameras:
+                self._cameras[camera_id].transition_until = 0.0
         return True
 
     def get_camera_ids(self) -> List[str]:
@@ -755,13 +909,17 @@ class CameraManager:
 
         # 回退到 OpenCV CPU 解码：网络流强制用 FFMPEG，本地摄像头可回退
         # 注：localhost 的 MJPEG 流用 CAP_ANY 自动选择后端（MSMF/DirectShow 对 MJPEG 支持更好）
-        # 网络流先用 HTTP GET 预检测（1s 超时），避免 VideoCapture() 内部的长时间阻塞
+        # 网络流先用 HTTP GET 预检测（连接 3s / 首字节 20s），避免 VideoCapture() 内部的长时间阻塞
         if cap is None:
             if is_network and source_str.startswith(("http://", "https://")):
                 import requests
                 try:
-                    resp = requests.get(source_str, stream=True, timeout=1.0)
+                    resp = requests.get(source_str, stream=True, timeout=(3.05, 20.0))
                     resp.close()
+                except requests.exceptions.Timeout:
+                    # 按需起播的源（ZLM 等）首帧要十几秒：超时只能说明"通但慢"，
+                    # 这里放行，交给 VideoCapture 自己的 open/read 超时去等首帧。
+                    logger.info(f"Camera {camera_id} source slow to first byte, opening anyway")
                 except Exception as e:
                     raise RuntimeError(f"Failed to reach video source: {source_str} ({e})")
 
@@ -776,8 +934,8 @@ class CameraManager:
             raise RuntimeError(f"Failed to open video source: {source}")
 
         cap.set(cv2.CAP_PROP_BUFFERSIZE, state.config.buffer_size)
-        cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 3000)
-        cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 3000)
+        cap.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 8000)
+        cap.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, 8000)
         if state.config.width is not None and state.config.height is not None:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, state.config.width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, state.config.height)
@@ -807,7 +965,8 @@ class CameraManager:
             state.status = CameraStatus.RECONNECTING
             state.reconnect_attempts += 1
             # 指数退避：1s→2s→4s→…→30s 封顶（连接成功后 attempts 重置）
-            backoff = min(30.0, 2.0 ** (state.reconnect_attempts - 1))
+            # 指数先封顶再求幂，避免 attempts 累积过大时 2**N 溢出炸死 reader 线程
+            backoff = min(30.0, 2.0 ** min(state.reconnect_attempts - 1, 5))
             state.next_reopen_time = time.time() + backoff
 
             max_attempts = state.config.max_reconnect_attempts

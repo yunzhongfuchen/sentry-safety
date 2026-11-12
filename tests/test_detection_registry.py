@@ -161,7 +161,7 @@ class TestDetectionTypeRegistry:
         assert merged["threshold"] == 0.8
         assert merged["roi"] == [[0.1, 0.1], [0.9, 0.9]]
         # inherited defaults
-        assert merged["cooldown"] == 60
+        assert merged["cooldown"] == 1800
         assert merged["consecutive_required"] == 3
 
     def test_to_api_list(self, tmp_path, monkeypatch):
@@ -231,7 +231,7 @@ class TestDetectionTypeRegistry:
         assert d["interval"] == 1
         assert d["threshold"] == 0.5
         assert d["consecutive_required"] == 3
-        assert d["cooldown"] == 60
+        assert d["cooldown"] == 1800
         assert d["use_vlm"] is False
         assert "min_box_count" not in d
         assert "max_box_count" not in d
