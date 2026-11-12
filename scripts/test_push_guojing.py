@@ -10,7 +10,7 @@ _project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _project_root)
 sys.path.insert(0, os.path.join(_project_root, "backend"))
 
-from backend.integrations.guojing.channel import GuojingWebhookChannel
+from backend.integrations.webhook.channel import WebhookChannel
 from backend.integrations.dingtalk.channel import DingTalkChannel
 
 TARGET_URL = os.getenv("GUOJING_PUSH_URL", "http://192.168.4.16:5004/v1/alarmRecord/sync")
@@ -61,7 +61,7 @@ def main():
         sys.exit(1)
 
     logs = []
-    channel = GuojingWebhookChannel(
+    channel = WebhookChannel(
         TARGET_URL, timeout=10.0,
         log=lambda msg, level="info": logs.append((level, msg)),
     )

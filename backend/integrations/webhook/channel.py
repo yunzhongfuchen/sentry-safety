@@ -1,5 +1,9 @@
 """
-国经公司 HTTP Webhook 告警推送通道实现
+自定义 Webhook 告警推送通道实现
+
+把告警报文以 JSON POST 发送到用户配置的任意 HTTP 接收地址。
+报文结构规范：外层信封 {event, event_id, sent_at, data}，data 为报警业务数据。
+成功判定：HTTP 200；若响应体是含 code 字段的 JSON，则要求 code == 0。
 """
 
 import json
@@ -15,18 +19,20 @@ from backend.integrations.base import AlarmPushChannel
 logger = logging.getLogger(__name__)
 
 
-class GuojingWebhookChannel(AlarmPushChannel):
-    """国经公司 webhook 通道：把告警报文以 JSON POST 发送到国经平台接收接口。
+class WebhookChannel(AlarmPushChannel):
+    """自定义 Webhook 通道：推送告警到用户配置的 HTTP 接口。
 
-    报文结构规范：
-    外层信封 {event, event_id, sent_at, data}，data 为报警业务数据。
+    types：订阅的检测类型列表；None 表示全部类型（含以后新增）。
     """
 
-    name = "guojing_webhook"
+    name = "webhook"
 
-    def __init__(self, url: str, timeout: float = 5.0, log=None):
+    def __init__(self, url: str, types=None, timeout: float = 5.0, log=None, token: str = ""):
         self.url = url
+        self.types = types
         self.timeout = timeout
+        # 接收方要求的访问令牌，非空时以 Authorization 头透传（国经平台用）
+        self.token = token
         self._log = log or (lambda msg, level="info": getattr(logger, level, logger.info)(msg))
 
     def build_event(
@@ -36,7 +42,7 @@ class GuojingWebhookChannel(AlarmPushChannel):
         snapshot_b64: Optional[str],
         frames_b64: list,
     ) -> dict:
-        """组装国经平台协议报文。alarm.created 带图片，alarm.reviewed 不带。"""
+        """组装协议报文。alarm.created 带图片，alarm.reviewed 不带。"""
         type_def = registry.get(record.get("detection_type", "")) or {}
         data = {
             "id": record.get("id"),
@@ -66,11 +72,14 @@ class GuojingWebhookChannel(AlarmPushChannel):
 
     def _post(self, payload: dict) -> bool:
         event_id = payload.get("event_id", "?")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if self.token:
+            headers["Authorization"] = self.token
         try:
             resp = requests.post(
                 self.url,
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=utf-8"},
+                headers=headers,
                 timeout=self.timeout,
             )
         except Exception as e:
@@ -81,11 +90,12 @@ class GuojingWebhookChannel(AlarmPushChannel):
             self._log(f"Alarm push {event_id} to {self.url} failed: HTTP {resp.status_code}", "error")
             return False
 
+        # 接收方返回含 code 字段的 JSON 时按约定要求 code == 0；非 JSON 响应视为成功
         try:
-            code = resp.json().get("code")
+            body = resp.json()
         except ValueError:
-            code = None
-        if code != 0:
+            body = None
+        if isinstance(body, dict) and "code" in body and body["code"] != 0:
             self._log(f"Alarm push {event_id} to {self.url} rejected: body={resp.text[:200]}", "error")
             return False
 
@@ -97,7 +107,3 @@ class GuojingWebhookChannel(AlarmPushChannel):
 
     def send_reviewed(self, record: dict) -> bool:
         return self._post(self.build_event("alarm.reviewed", record, None, []))
-
-
-# 别名兼容
-WebhookChannel = GuojingWebhookChannel

@@ -263,6 +263,23 @@
                                     </select>
                                 </div>
                             </div>
+
+                            <div class="glass-card">
+                                <div style="font-size: 13px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; margin-bottom: 14px;">流断自愈</div>
+                                <div class="gc-form-field">
+                                    <label>启用</label>
+                                    <select class="clay-select" v-model="settings.stream_recover_enabled" @change="saveSystemSettings">
+                                        <option :value="true">是</option>
+                                        <option :value="false">否</option>
+                                    </select>
+                                </div>
+                                <div class="gc-form-field"><label>平台地址</label><input type="text" class="clay-input" v-model="settings.stream_recover_url" @change="saveSystemSettings" placeholder="http://192.168.4.16:5004" /></div>
+                                <div class="gc-form-field"><label>无帧阈值 (秒)</label><input type="number" class="clay-input" v-model.number="settings.stream_recover_timeout_s" min="1" @change="saveSystemSettings" /></div>
+                                <div class="gc-form-field"><label>重试间隔 (秒)</label><input type="number" class="clay-input" v-model.number="settings.stream_recover_retry_s" min="1" @change="saveSystemSettings" /></div>
+                                <div class="gc-form-field"><label>失败次数阈值 (次)</label><input type="number" class="clay-input" v-model.number="settings.stream_recover_fail_threshold" min="1" @change="saveSystemSettings" /></div>
+                                <div class="gc-form-field"><label>退避上限 (秒)</label><input type="number" class="clay-input" v-model.number="settings.stream_recover_max_backoff_s" min="1" @change="saveSystemSettings" /></div>
+                                <p style="margin: 4px 0 0; font-size: 12px; color: var(--text-secondary);">相机累计无新帧超过阈值时，调用「平台地址/v1/camera/play/{id}」重新触发上游起播</p>
+                            </div>
                         </div>
                         <p style="margin-bottom: 8px; font-size: 13px; color: var(--text-secondary);">修改后立即自动保存生效</p>
 
@@ -315,43 +332,48 @@
                     <!-- Push Tab -->
                     <div v-if="tab === 'push'">
                         <div style="display: flex; gap: 10px; margin-bottom: 18px; align-items: center;">
-                            <select class="clay-select" v-model="newCardPlatform" style="width: 120px;">
+                            <select class="clay-select" v-model="newCardPlatform" style="width: 140px;">
                                 <option value="dingtalk">钉钉</option>
                                 <option value="feishu">飞书</option>
+                                <option value="webhook">自定义 Webhook</option>
                             </select>
                             <button class="clay-button primary" @click="addPushCard">+ 添加推送卡片</button>
                         </div>
 
                         <div v-if="!pushCards.length" style="color: var(--text-muted); padding: 8px 0 16px;">
-                            暂无推送配置，选择平台后点击上方按钮添加群机器人
+                            暂无推送配置，选择平台后点击上方按钮添加推送卡片
                         </div>
 
                         <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 16px;">
                         <div v-for="(card, idx) in pushCards" :key="idx" class="glass-card" style="display: flex; flex-direction: column;">
                             <div style="margin-bottom: 14px; font-size: 13px; font-weight: 600; color: var(--text-muted); text-transform: uppercase;">
-                                <span class="type-badge" :class="card.platform === 'feishu' ? 'mask' : 'uniform'" style="margin-right: 6px;">{{ card.platform === 'feishu' ? '飞书' : '钉钉' }}</span>
-                                {{ card.name || '群机器人 #' + (idx + 1) }}
+                                <span class="type-badge" :class="platformBadgeClass(card.platform)" style="margin-right: 6px;">{{ platformLabel(card.platform) }}</span>
+                                {{ card.name || '推送卡片 #' + (idx + 1) }}
                             </div>
                             <div class="gc-form-field">
                                 <label>卡片名称（备注用，可留空）</label>
                                 <input class="clay-input" v-model="card.name" placeholder="如：消防值班群" />
                             </div>
                             <div class="gc-form-field">
-                                <label>Webhook 地址（留空则此卡不推送）</label>
-                                <input class="clay-input" v-model="card.webhook_url" :placeholder="card.platform === 'feishu' ? 'https://open.feishu.cn/open-apis/bot/v2/hook/...' : 'https://oapi.dingtalk.com/robot/send?access_token=...'" />
+                                <label>{{ card.platform === 'webhook' ? '推送地址（留空则此卡不推送）' : 'Webhook 地址（留空则此卡不推送）' }}</label>
+                                <input class="clay-input" v-model="card.webhook_url" :placeholder="webhookPlaceholder(card.platform)" />
                             </div>
-                            <div class="gc-form-field">
+                            <div class="gc-form-field" v-if="card.platform !== 'webhook'">
                                 <label>加签密钥（留空不加签）</label>
                                 <div style="display: flex; gap: 8px;">
                                     <input class="clay-input" :type="card._showSecret ? 'text' : 'password'" v-model="card.secret" placeholder="SEC..." style="flex: 1;" />
                                     <button class="clay-button" @click="card._showSecret = !card._showSecret">{{ card._showSecret ? '隐藏' : '显示' }}</button>
                                 </div>
                             </div>
-                            <div class="gc-form-field">
+                            <div class="gc-form-field" v-if="card.platform !== 'webhook'">
                                 <label>对外访问地址（留空不带快照）</label>
-                                <input class="clay-input" v-model="card.base_url" placeholder="http://192.168.x.x:8111" />
+                                <div style="display: flex; gap: 8px;">
+                                    <input class="clay-input" v-model="card.base_url" placeholder="http://192.168.x.x:8111" style="flex: 1;" />
+                                    <button class="clay-button" type="button" @click="autoDetectBaseUrl(card)" :disabled="card._detecting">{{ card._detecting ? '获取中…' : '自动识别' }}</button>
+                                </div>
                                 <p style="margin-top: 4px; font-size: 12px; color: var(--text-muted);">{{ card.platform === 'feishu' ? '飞书卡片不支持外链图片，消息中将附快照查看链接' : '钉钉消息中将内嵌报警快照图片' }}</p>
                             </div>
+                            <p v-if="card.platform === 'webhook'" style="margin: 0 0 12px; font-size: 12px; color: var(--text-muted);">报文为 JSON 信封协议（含快照与检测帧 base64），POST 到推送地址</p>
                             <div class="gc-form-field">
                                 <label>推送类型</label>
                                 <label style="display: flex; align-items: center; gap: 6px; font-weight: 500; margin-bottom: 6px;">
@@ -363,12 +385,12 @@
                                     </label>
                                 </div>
                             </div>
-                            <div style="display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 12px; flex-wrap: wrap;">
+                            <div style="display: flex; align-items: center; gap: 10px; margin-top: auto; padding-top: 12px; flex-wrap: wrap;">
                                 <button class="clay-button" @click="testPushCard(card)" :disabled="card._testing">{{ card._testing ? '发送中…' : '发送测试消息' }}</button>
-                                <button class="clay-button" style="padding: 6px 14px; color: var(--danger);" @click="removePushCard(idx)">删除</button>
-                                <button class="clay-button primary" style="padding: 6px 14px;" @click="savePushCard(card)" :disabled="card._saving">{{ card._saving ? '保存中…' : '保存' }}</button>
+                                <button class="clay-button" style="color: var(--danger);" @click="removePushCard(idx)">删除</button>
+                                <button class="clay-button primary" @click="savePushCard(card)" :disabled="card._saving">{{ card._saving ? '保存中…' : '保存' }}</button>
                                 <span v-if="card._testResult" :style="{ color: card._testResult.ok ? 'var(--success)' : 'var(--danger)', fontSize: '13px' }">
-                                    {{ card._testResult.ok ? '✓ 推送成功，请到群里查看' : '✗ ' + card._testResult.error }}
+                                    {{ card._testResult.ok ? '✓ 推送成功' : '✗ ' + card._testResult.error }}
                                 </span>
                             </div>
                         </div>
@@ -584,9 +606,24 @@
                         if (settings.value.gpu_scheduler_interval === undefined) settings.value.gpu_scheduler_interval = 0.5;
                         if (settings.value.gpu_scheduler_half === undefined) settings.value.gpu_scheduler_half = false;
                         if (settings.value.emergency_cleanup_ratio === undefined) settings.value.emergency_cleanup_ratio = 0.5;
+                        if (settings.value.stream_recover_enabled === undefined) settings.value.stream_recover_enabled = true;
+                        if (settings.value.stream_recover_url === undefined) settings.value.stream_recover_url = 'http://192.168.4.16:5004';
+                        if (settings.value.stream_recover_timeout_s === undefined) settings.value.stream_recover_timeout_s = 90;
+                        if (settings.value.stream_recover_retry_s === undefined) settings.value.stream_recover_retry_s = 60;
+                        if (settings.value.stream_recover_fail_threshold === undefined) settings.value.stream_recover_fail_threshold = 3;
+                        if (settings.value.stream_recover_max_backoff_s === undefined) settings.value.stream_recover_max_backoff_s = 600;
                         pushCards.value = normalizePushCards(data);
                     } catch (e) { console.error('加载设置失败:', e); }
                 }
+
+                const PLATFORM_META = {
+                    dingtalk: { label: '钉钉', badge: 'uniform', placeholder: 'https://oapi.dingtalk.com/robot/send?access_token=...' },
+                    feishu: { label: '飞书', badge: 'mask', placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...' },
+                    webhook: { label: '自定义 Webhook', badge: 'cigarette', placeholder: 'http://192.168.x.x:9000/alarm' },
+                };
+                const platformLabel = (p) => (PLATFORM_META[p] || {}).label || p;
+                const platformBadgeClass = (p) => (PLATFORM_META[p] || {}).badge || '';
+                const webhookPlaceholder = (p) => (PLATFORM_META[p] || {}).placeholder || '';
 
                 function normalizePushCards(data) {
                     // 统一键 push_channels；兼容旧键 dingtalk_channels（视为钉钉卡）与更早的三字段配置
@@ -603,7 +640,7 @@
                         }];
                     }
                     return source.map(c => ({
-                        platform: c.platform === 'feishu' ? 'feishu' : 'dingtalk',
+                        platform: PLATFORM_META[c.platform] ? c.platform : 'dingtalk',
                         name: c.name || '', webhook_url: c.webhook_url || '', secret: c.secret || '',
                         base_url: c.base_url || '', all_types: c.all_types !== false, types: c.types || [],
                         _showSecret: false, _testing: false, _saving: false, _testResult: null
@@ -681,7 +718,13 @@
                             use_gpu_scheduler: settings.value.use_gpu_scheduler,
                             gpu_scheduler_num_queues: settings.value.gpu_scheduler_num_queues,
                             gpu_scheduler_interval: settings.value.gpu_scheduler_interval,
-                            gpu_scheduler_half: settings.value.gpu_scheduler_half
+                            gpu_scheduler_half: settings.value.gpu_scheduler_half,
+                            stream_recover_enabled: settings.value.stream_recover_enabled,
+                            stream_recover_url: settings.value.stream_recover_url,
+                            stream_recover_timeout_s: settings.value.stream_recover_timeout_s,
+                            stream_recover_retry_s: settings.value.stream_recover_retry_s,
+                            stream_recover_fail_threshold: settings.value.stream_recover_fail_threshold,
+                            stream_recover_max_backoff_s: settings.value.stream_recover_max_backoff_s
                         };
                         const res = await fetch('/settings', {
                             method: 'POST',
@@ -725,12 +768,30 @@
                     finally { card._saving = false; }
                 }
 
+                async function autoDetectBaseUrl(card) {
+                    card._detecting = true;
+                    try {
+                        const res = await fetch('/api/system/detected-base-url');
+                        const data = await res.json();
+                        if (data && data.base_url) {
+                            card.base_url = data.base_url;
+                            showToast(`已识别服务器地址：${data.base_url}`, 'success');
+                        } else {
+                            showToast('未识别到有效服务器地址', 'warning');
+                        }
+                    } catch (e) {
+                        showToast('识别失败：' + e.message, 'error');
+                    } finally {
+                        card._detecting = false;
+                    }
+                }
+
                 function addPushCard() {
                     pushCards.value.push({
                         platform: newCardPlatform.value,
                         name: '', webhook_url: '', secret: '', base_url: '',
                         all_types: true, types: [],
-                        _showSecret: false, _testing: false, _saving: false, _testResult: null
+                        _showSecret: false, _testing: false, _saving: false, _detecting: false, _testResult: null
                     });
                 }
 
@@ -751,7 +812,12 @@
                         const res = await fetch('/settings/dingtalk/test', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ webhook_url: card.webhook_url || '', secret: card.secret || '', platform: card.platform })
+                            body: JSON.stringify({
+                                webhook_url: card.webhook_url || '',
+                                secret: card.secret || '',
+                                base_url: card.base_url || '',
+                                platform: card.platform
+                            })
                         });
                         const data = await res.json();
                         card._testResult = { ok: !!data.ok, error: data.error || '推送失败' };
@@ -1120,9 +1186,10 @@
                     tab, sidebar, cameras, settings, models, detectorInfo, selectedCameras,
                     cameraDialog, roiDialog, roiCanvas, toast, settingsInitial, logs, systemMode, detectionTypes,
                     pushCards, newCardPlatform, autostart, autostartLoading,
+                    platformLabel, platformBadgeClass, webhookPlaceholder,
                     selectedAlgorithmKey, roiState, currentRegion, availableAlgorithms, addedAlgorithms, roiDialogLabel, roiFallbackStyle,
                     loadCameras, loadSettings, loadModels,
-                    saveVlmSettings, saveDefaultTypes, saveSystemSettings, savePushCard, addPushCard, removePushCard, testPushCard, loadAutostart, toggleAutostart,
+                    saveVlmSettings, saveDefaultTypes, saveSystemSettings, savePushCard, addPushCard, removePushCard, testPushCard, autoDetectBaseUrl, loadAutostart, toggleAutostart,
                     openCameraDialog, closeCameraDialog, resetCameraTypes, saveCamera, deleteCamera,
                     addAlgorithm, removeAlgorithm,
                     openRoiDialog, onSnapshotLoad, onSnapshotError,

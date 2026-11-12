@@ -7,7 +7,7 @@ from unittest.mock import patch, MagicMock
 import pytest
 
 from backend.integrations.base import AlarmPushChannel
-from backend.integrations.guojing.channel import GuojingWebhookChannel as WebhookChannel
+from backend.integrations.webhook.channel import WebhookChannel
 from backend.integrations.manager import IntegrationManager as PushManager
 
 
@@ -36,7 +36,7 @@ class TestBuildEvent:
     def test_created_event_structure(self):
         """created 报文：信封 + 全量 data + 图片"""
         record = _make_record()
-        with patch("backend.integrations.guojing.channel.registry") as mock_reg:
+        with patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             ch = WebhookChannel("http://x/y")
             payload = ch.build_event("alarm.created", record, "SNAP", ["F1", "F2"])
@@ -60,7 +60,7 @@ class TestBuildEvent:
             reason="[VLM 确认] 真的有明火",
             vlm_review={"confirmed": True, "confidence": 0.92, "reason": "真的有明火"},
         )
-        with patch("backend.integrations.guojing.channel.registry") as mock_reg:
+        with patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             ch = WebhookChannel("http://x/y")
             payload = ch.build_event("alarm.reviewed", record, None, [])
@@ -79,8 +79,8 @@ class TestWebhookSend:
 
     def test_send_success_returns_true(self):
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.guojing.channel.requests.post") as mock_post, \
-             patch("backend.integrations.guojing.channel.registry") as mock_reg:
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             resp = MagicMock(status_code=200)
             resp.json.return_value = {"code": 0}
@@ -95,8 +95,8 @@ class TestWebhookSend:
     def test_send_http_200_but_code_nonzero_is_failure(self):
         """HTTP 200 但 body code != 0 视为失败（按文档约定）"""
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.guojing.channel.requests.post") as mock_post, \
-             patch("backend.integrations.guojing.channel.registry") as mock_reg:
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             resp = MagicMock(status_code=200)
             resp.json.return_value = {"code": 500}
@@ -105,10 +105,53 @@ class TestWebhookSend:
             ok = ch.send_created(_make_record(), None, [])
         assert ok is False
 
+    def test_send_http_200_non_json_body_is_success(self):
+        """接收方返回非 JSON 的 200 响应（如纯文本 ok）视为成功"""
+        ch = WebhookChannel("http://x/y")
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
+            mock_reg.get.return_value = {"label": "明火"}
+            resp = MagicMock(status_code=200)
+            resp.json.side_effect = ValueError("not json")
+            mock_post.return_value = resp
+            ok = ch.send_created(_make_record(), None, [])
+        assert ok is True
+
+    def test_types_subscription_filters_records(self):
+        """订阅类型之外的报警不推送"""
+        ch = WebhookChannel("http://x/y", types=["smoke"])
+        assert ch.accepts(_make_record(detection_type="smoke")) is True
+        assert ch.accepts(_make_record(detection_type="fire")) is False
+
+    def test_token_sent_as_authorization_header(self):
+        """配置了令牌时以 Authorization 头透传（国经平台要求）"""
+        ch = WebhookChannel("http://x/y", token="TOK123")
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
+            mock_reg.get.return_value = {"label": "明火"}
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {"code": 0}
+            mock_post.return_value = resp
+            assert ch.send_created(_make_record(), None, []) is True
+        headers = mock_post.call_args.kwargs["headers"]
+        assert headers["Authorization"] == "TOK123"
+
+    def test_no_token_omits_authorization_header(self):
+        """没配令牌时不带 Authorization 头，保持旧行为"""
+        ch = WebhookChannel("http://x/y")
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
+            mock_reg.get.return_value = {"label": "明火"}
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {"code": 0}
+            mock_post.return_value = resp
+            assert ch.send_created(_make_record(), None, []) is True
+        assert "Authorization" not in mock_post.call_args.kwargs["headers"]
+
     def test_send_http_error_returns_false_no_raise(self):
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.guojing.channel.requests.post") as mock_post, \
-             patch("backend.integrations.guojing.channel.registry") as mock_reg:
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             mock_post.return_value = MagicMock(status_code=500)
             ok = ch.send_created(_make_record(), None, [])
@@ -116,8 +159,8 @@ class TestWebhookSend:
 
     def test_send_network_error_returns_false_no_raise(self):
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.guojing.channel.requests.post") as mock_post, \
-             patch("backend.integrations.guojing.channel.registry") as mock_reg:
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             mock_post.side_effect = ConnectionError("refused")
             ok = ch.send_created(_make_record(), None, [])
@@ -127,8 +170,8 @@ class TestWebhookSend:
         """成功/失败都通过注入的 log 回调记录，带 event_id"""
         logs = []
         ch = WebhookChannel("http://x/y", log=lambda msg, level="info": logs.append((level, msg)))
-        with patch("backend.integrations.guojing.channel.requests.post") as mock_post, \
-             patch("backend.integrations.guojing.channel.registry") as mock_reg:
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+             patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             ok_resp = MagicMock(status_code=200)
             ok_resp.json.return_value = {"code": 0}

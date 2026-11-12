@@ -170,7 +170,6 @@ class TestInitIntegrationManager:
         from backend.integrations import init_integration_manager
 
         mgr = init_integration_manager({
-            "alarm_push_webhook_url": "",
             "dingtalk_webhook_url": "https://x/hook",
             "dingtalk_secret": "SECabc",
             "dingtalk_base_url": "http://192.168.1.10:8111",
@@ -182,16 +181,35 @@ class TestInitIntegrationManager:
         assert ch.secret == "SECabc"
         assert ch.snapshot_base_url == "http://192.168.1.10:8111"
 
-    def test_both_channels_registered(self):
+    def test_webhook_card_registered(self):
+        from backend.integrations import init_integration_manager
+        from backend.integrations.webhook.channel import WebhookChannel
+
+        mgr = init_integration_manager({
+            "push_channels": [
+                {"platform": "webhook", "name": "国经平台", "webhook_url": "http://guojing/hook",
+                 "all_types": False, "types": ["fire", "smoke"]},
+            ],
+            "dingtalk_webhook_url": "https://x/hook",
+        })
+        assert len(mgr.channels) == 1  # push_channels 存在时旧钉钉字段不再兜底
+        ch = mgr.channels[0]
+        assert isinstance(ch, WebhookChannel)
+        assert ch.url == "http://guojing/hook"
+        assert ch.types == ["fire", "smoke"]
+
+    def test_webhook_card_token_and_global_fallback(self):
+        """webhook 卡片令牌：卡片配置优先，否则复用 stream_recover_token"""
         from backend.integrations import init_integration_manager
 
         mgr = init_integration_manager({
-            "alarm_push_webhook_url": "http://guojing/hook",
-            "dingtalk_webhook_url": "https://x/hook",
+            "push_channels": [
+                {"platform": "webhook", "webhook_url": "http://g/1", "token": "CARD_TOK"},
+                {"platform": "webhook", "webhook_url": "http://g/2"},
+            ],
+            "stream_recover_token": "GLOBAL_TOK",
         })
-        assert len(mgr.channels) == 2
-        names = {c.name for c in mgr.channels}
-        assert names == {"guojing_webhook", "dingtalk"}
+        assert [c.token for c in mgr.channels] == ["CARD_TOK", "GLOBAL_TOK"]
 
     def test_no_channels_when_urls_empty(self):
         from backend.integrations import init_integration_manager
@@ -312,23 +330,56 @@ class TestDingtalkTestEndpoint:
         # 加签参数已拼到请求 URL 上
         assert "sign=" in mock_post.call_args.args[0]
 
-    def test_dingtalk_reject_returns_error_message(self):
+    def test_test_push_with_base_url_includes_image(self):
         from fastapi.testclient import TestClient
         from backend.main_multi import app
 
         client = TestClient(app)
         with patch("backend.integrations.dingtalk.channel.requests.post") as mock_post:
-            resp_bad = MagicMock(status_code=200)
-            resp_bad.json.return_value = {"errcode": 310000, "errmsg": "keywords not in content"}
-            resp_bad.text = '{"errcode":310000,"errmsg":"keywords not in content"}'
-            mock_post.return_value = resp_bad
+            resp_ok = MagicMock(status_code=200)
+            resp_ok.json.return_value = {"errcode": 0, "errmsg": "ok"}
+            mock_post.return_value = resp_ok
             resp = client.post("/settings/dingtalk/test", json={
                 "webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=x",
+                "base_url": "http://192.168.1.10:8111",
+                "platform": "dingtalk",
             })
         assert resp.status_code == 200
-        data = resp.json()
-        assert data["ok"] is False
-        assert data["error"]
+        assert resp.json() == {"ok": True, "error": None}
+        body = json.loads(mock_post.call_args.kwargs["data"])
+        assert "![测试快照](http://192.168.1.10:8111/api/test/image)" in body["markdown"]["text"]
+
+    def test_api_test_image_returns_jpeg(self):
+        from fastapi.testclient import TestClient
+        from backend.main_multi import app
+
+        client = TestClient(app)
+        resp = client.get("/api/test/image")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"] == "image/jpeg"
+        assert len(resp.content) > 1000
+
+    def test_webhook_platform_sends_envelope(self):
+        """platform=webhook 时按通用信封协议推送测试报文（含快照 base64）"""
+        from fastapi.testclient import TestClient
+        from backend.main_multi import app
+
+        client = TestClient(app)
+        with patch("backend.integrations.webhook.channel.requests.post") as mock_post:
+            resp_ok = MagicMock(status_code=200)
+            resp_ok.json.return_value = {"code": 0}
+            mock_post.return_value = resp_ok
+            resp = client.post("/settings/dingtalk/test", json={
+                "webhook_url": "http://192.168.1.20:9000/alarm",
+                "platform": "webhook",
+            })
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "error": None}
+        assert mock_post.call_args.args[0] == "http://192.168.1.20:9000/alarm"
+        body = json.loads(mock_post.call_args.kwargs["data"])
+        assert body["event"] == "alarm.created"
+        assert body["data"]["id"] == "test_push"
+        assert body["data"]["snapshot"]  # 快照 base64 非空
 
 
 class TestSettingsHotReload:

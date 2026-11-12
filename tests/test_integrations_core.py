@@ -1,10 +1,10 @@
 from unittest.mock import patch, MagicMock
 from backend.integrations.base import AlarmPushChannel
 from backend.integrations.manager import IntegrationManager
-from backend.integrations.guojing.channel import GuojingWebhookChannel
+from backend.integrations.webhook.channel import WebhookChannel
 
-def test_guojing_channel_build_event():
-    channel = GuojingWebhookChannel("http://test.local/hook")
+def test_webhook_channel_build_event():
+    channel = WebhookChannel("http://test.local/hook")
     record = {
         "id": "cam01_fire_1000",
         "camera_id": "cam01",
@@ -19,7 +19,7 @@ def test_guojing_channel_build_event():
         "source": "small_model",
         "frame_count": 1,
     }
-    with patch("backend.integrations.guojing.channel.registry") as mock_reg:
+    with patch("backend.integrations.webhook.channel.registry") as mock_reg:
         mock_reg.get.return_value = {"label": "明火"}
         event = channel.build_event("alarm.created", record, "b64_snap", ["b64_f1"])
         assert event["event"] == "alarm.created"
