@@ -159,7 +159,77 @@ RPOP  <pid>-100-pre-...   -> 反复返回 nil
 - 踩坑：`pkill -f rpc_dms` 会匹配到执行它的 shell 自身（命令行含同样字符串），
   在 SSH 里执行要用 `pkill -f "[r]pc_dms"`。
 
-## 8. 参考资料
+## 8. 官方端到端示例验证（已跑通，2026-11-12）
+
+### 8.1 文档读取方式（重要）
+
+`document.corerain.com` 是 Wiki.js。子页面正文需要登录，但：
+- `GET /<页面路径>` **可以直接渲染出正文**（无需登录）；
+- `POST /graphql` 匿名查询 `{ pages { list { id path title } } }` 可拿到全部 75 个页面路径。
+
+本次用这两种方式拿到了「端到端推理示例（N460H 加速卡）」
+（路径 `further-reading/end-to-endexmple-N460H`）与「资源下载」（`Download`）全文。
+
+### 8.2 官方推荐架构（Host + SoC 协同）
+
+```
+视频文件 / RTSP ──► host_stream（Host：拉流 + 取 GOP）──PCIe──► soc_stream_service（SoC）
+                                                                ├─ 硬件解码
+                                                                ├─ YOLO 推理 + 后处理
+                                                                └─ 可选 OSD 叠加 + 硬件编码回传 RTSP
+```
+
+- Host 侧只是「拉流 + 送码流」，**解码和推理都在卡上**，Host CPU 几乎不占用。
+- SoC 服务监听 **15660**，提供 `/health`、`POST /stream/{id}/init|/gop|/stop`、`GET /status/{id}`。
+- 部署工具链：`start_soc.sh`（sshpass 上传二进制 + `rbo/*.rbo` 到 `/opt/soc_stream_service`，
+  卡上 `root/admin`，带 `soc_run.sh` 看门狗）。
+
+### 8.3 实测结果
+
+| 步骤 | 结果 |
+|------|------|
+| 示例包 `rbdemos_460h-1.0.0.tar.gz`（109 MB，OSS 直链） | 下载解压 OK |
+| `./build.sh`（在 `corerain/rbaidev:v3.6.0` 容器内，交叉编译在 `/opt/rb/cc`） | **编译通过**，产出 `bin/host_stream`、`bin/soc_stream_service` |
+| `./start_soc.sh` 部署到 `192.168.99.102` | 部署成功，`/health` 返回 `ok` |
+| `./bin/host_stream 01_1stream_1engine.json` | **跑通**：解码 50 fps、推理 ~32 fps、链路无丢包（`q_gop=0`） |
+
+宿主机需补一个运行时依赖：`dnf install -y glog`（否则 `libglog.so.1` 缺失），
+`ffmpeg-libs` 之前已装。
+
+自带 RBO 模型：`yolov5s6_end2end` / `yolov8n` / `yolov11s` / `yolo26n` / `yolo26s`。
+
+### 8.4 接入 sentry-safety 的关键结论
+
+1. **不要再走 `rb_shim` + RBStreamer 图那条路**（图里带 `dev_id` 的节点会被切到设备子图，
+   需要卡侧 worker 配合，调试成本高且官方示例根本不这么用）。官方示例直接调卡上
+   `CRRuntime`（`Graph.h` / `cr_rt::Tensor`），Host 只做码流搬运。
+2. **检测结果当前不回传 Host**：`YolovxBoxOutput{x,y,w,h,confidence,label}` 只用于 OSD 叠加，
+   `/status/{id}` 只给统计（帧数、fps、队列）。**必须在 `soc_side` 加结果回传**：
+   `infer_pipeline.hpp` 已有 `InferCompleteFn(boxes, nv12)` 回调，在这里把
+   `boxes` 序列化成 JSON（附 `stream_id`、帧序号、pts）POST 到我们的后端即可；
+   需要画面时同一回调里可编码 JPEG 一起回传（供 VLM 复核用）。
+3. **模型仍是硬门槛**：自带 RBO 都是 COCO 80 类。项目的 9 类
+   （helmet / no_helmet / mask / no_mask / vest / no_vest / fire / smoke / cigarette）
+   必须自己编：`yolo11s_joint9v3_9cls_640.pt → ONNX → SG-IR → 量化 → RBO`。
+
+### 8.5 RBCC 编译环境（已定位下载源）
+
+`Download` 页的直链（无需登录）：
+
+```
+https://modelzoo.oss-cn-shenzhen.aliyuncs.com/docker_images/rbcc_env_v2.5.2.tar.gz   # 4.86 GB
+https://modelzoo.oss-cn-shenzhen.aliyuncs.com/rbmodelzoo_v2.3.0.zip                  # 2.4 MB
+https://rbbsp.oss-cn-shenzhen.aliyuncs.com/demos/rbdemos_460h-1.0.0.tar.gz           # 109 MB
+```
+
+之前误判「全机没有 RBCC」，是因为 `/root/rbcc_env_v3.7.0.tar.gz` 的名字有误导，
+其 manifest 实为 `corerain/rbaisdk:v3.7.0`（arm64，488 MB）。真正的 RBCC 是 4.86 GB 的
+`rbcc_env`，容器内 `rbcc -v` 可用，编译流程：
+`rbcc parse --onnx x.onnx --sg x.sg` → 量化（校准集）→ `rbcc build` → `x.rbo`。
+
+注意：RBCC 与 PyTorch 依赖冲突，**编译脚本里不能 `import torch`**（ONNX 要先导出好）。
+
+## 9. 参考资料
 
 
 - 本地 SDK 文档：`/opt/rb/rbstreamer-host-1.0.0/doc/*.md`（API 列表、开发指南、配置文件指导手册、错误码）
