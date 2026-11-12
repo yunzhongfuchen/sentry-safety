@@ -42,6 +42,33 @@ class TestReopenBackoff:
             cm._reopen_capture("cam_01")
         assert state.next_reopen_time - before == pytest.approx(30.0, abs=0.1)
 
+    def test_reopen_backoff_no_overflow_on_huge_attempts(self):
+        """reconnect_attempts 累积到 1024+ 时退避计算不得溢出（修复 OverflowError 炸死 reader 线程）"""
+        cm, state = self._make_manager()
+        state.reconnect_attempts = 1024
+        with patch.object(cm, "_open_capture"):
+            before = time.time()
+            cm._reopen_capture("cam_01")  # 旧代码此处抛 OverflowError: 2.0**1024
+        assert state.reconnect_attempts == 1025
+        assert state.next_reopen_time - before == pytest.approx(30.0, abs=0.1)
+
+    def test_reader_loop_survives_unexpected_exception(self):
+        """reader 线程遇到意外异常时不死亡，按重启节奏继续运行"""
+        cm, state = self._make_manager()
+        state.cap = None
+        state.next_reopen_time = 0  # 立即触发重连
+
+        with patch.object(
+            cm, "_reopen_capture", side_effect=OverflowError("Result too large")
+        ):
+            t = threading.Thread(target=cm._reader_loop, args=("cam_01",), daemon=True)
+            t.start()
+            time.sleep(0.3)  # 已崩溃过一次并被外层捕获
+            assert t.is_alive()  # 线程仍然存活
+            state.reader_stop.set()
+            t.join(timeout=2.0)
+        assert not t.is_alive()
+
     def test_open_capture_resets_reopen_schedule(self):
         """连接成功后 reconnect_attempts 与 next_reopen_time 均重置"""
         cm, state = self._make_manager()
