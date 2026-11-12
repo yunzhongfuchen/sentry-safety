@@ -13,6 +13,7 @@ venv/
 
 # Environment variables
 .env
+.env.default
 
 # Data & logs (runtime generated)
 data/
@@ -23,6 +24,7 @@ logs/
 config/*.json
 !config/*.example.json
 config/*.bak
+config/*.bak-*
 config/*.pre-migration-bak
 
 # Uploaded videos (large binaries)
@@ -52,6 +54,7 @@ uploads/
 .codegraph/
 .playwright-mcp/
 .VSCodeCounter/
+.workbuddy/
 
 # Playwright page snapshots left in repo root
 /camera-dialog-*.yml
@@ -78,3 +81,11 @@ sophon-stream-master/
 
 # Exported model metadata (local artifact)
 *.onnx.meta.json
+
+# Large dataset / draft / deployment-copy directories (never commit)
+_tmp/
+.tmp-*/
+交大测试集/
+docs/acceptance_assets/
+*.tar
+*.zip
