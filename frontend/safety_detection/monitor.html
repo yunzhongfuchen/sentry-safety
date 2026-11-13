@@ -594,7 +594,10 @@
                 }
 
                 function updateUtc() {
-                    utcTime.value = new Date().toISOString().slice(11, 19);
+                    // 顶栏时钟显示本机本地时间（此前用 toISOString 取到的是 UTC，比北京时间慢 8 小时）
+                    const d = new Date();
+                    const p = (n) => String(n).padStart(2, '0');
+                    utcTime.value = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
                 }
 
                 watch(mainCameraId, () => {

@@ -66,6 +66,7 @@ class CorerainBridge:
         self.frame_miss = 0
         self.no_schedule = 0
         self.raw_empty = 0
+        self.boxes_filtered = 0
         self.last_boxes = 0
         self.last_labels: Dict[str, int] = {}
         self._ticks = 0
@@ -105,6 +106,7 @@ class CorerainBridge:
             "frame_miss": self.frame_miss,
             "no_schedule": self.no_schedule,
             "raw_empty": self.raw_empty,
+            "boxes_filtered": self.boxes_filtered,
             "errors": self.errors,
             "overlay_calls": self.overlay_calls,
             "overlay_none": self.overlay_none,
@@ -187,6 +189,34 @@ class CorerainBridge:
                 continue
         return result
 
+    @staticmethod
+    def _is_plausible_person_box(label: str, w: float, h: float,
+                                 width: int, height: int) -> bool:
+        """人物躯干类（vest/no_vest）的几何合理性过滤。
+
+        9 类小模型在墙面、控制台、货架等静态场景上会产生扁平的误检框
+        （实测 w≈70px、h≈45px，h/w≈0.6），而真正的人体躯干框基本是竖长的
+        （h/w ≥ 1.2）。这里只拦"明显不可能是人"的框，不做精确判断，
+        阈值可通过 CORERAIN_PERSON_BOX_MIN_AREA / _MIN_HW 调整。
+        """
+        if label not in ("vest", "no_vest"):
+            return True
+        if w <= 1 or h <= 1:
+            return False
+        try:
+            min_area = float(os.environ.get("CORERAIN_PERSON_BOX_MIN_AREA", "0.0008"))
+        except ValueError:
+            min_area = 0.0008
+        try:
+            min_hw = float(os.environ.get("CORERAIN_PERSON_BOX_MIN_HW", "1.2"))
+        except ValueError:
+            min_hw = 1.2
+        if (w * h) / float(max(width * height, 1)) < min_area:
+            return False
+        if h / w < min_hw:
+            return False
+        return True
+
     def _build_raw(self, dtype: str, boxes: List[dict], width: int, height: int) -> Dict[str, List[dict]]:
         """归一化检测框 -> registry raw 格式（按 dtype 的模型逐个灌入）"""
         type_def = registry.get(dtype) or {}
@@ -197,7 +227,8 @@ class CorerainBridge:
                 continue
             items: List[dict] = []
             for box in boxes:
-                class_id = index_by_name.get(str(box.get("label")))
+                label = str(box.get("label"))
+                class_id = index_by_name.get(label)
                 if class_id is None:
                     continue
                 x = float(box.get("x", 0.0)) * width
@@ -205,6 +236,9 @@ class CorerainBridge:
                 w = float(box.get("w", 0.0)) * width
                 h = float(box.get("h", 0.0)) * height
                 if w <= 1 or h <= 1:
+                    continue
+                if not self._is_plausible_person_box(label, w, h, width, height):
+                    self.boxes_filtered += 1
                     continue
                 items.append({
                     "xyxy": [x, y, x + w, y + h],
