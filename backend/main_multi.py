@@ -503,6 +503,9 @@ def init_components():
             camera_manager, multi_detector, safety_detector, log=log_message)
         if corerain_bridge is not None:
             app.state.corerain_bridge = corerain_bridge
+            # 让监控页主画面直接叠加卡侧框（否则本地推理已让位，画面上不会出现任何框）
+            if selected_camera_display is not None:
+                selected_camera_display.set_corerain_bridge(corerain_bridge)
     except Exception as e:
         log_message(f"Corerain bridge init failed: {e}", "error")
 
@@ -1988,6 +1991,13 @@ class SelectedCameraDisplay:
         self._remote_detector = None
         self._remote_display_rid: Optional[str] = None
         self._remote_display_deadline: float = 0.0
+        # N460H 加速卡：由卡侧出框，本地只取框画在主画面上
+        self._corerain_bridge = None
+        self._overlay_dbg_ts = 0.0
+
+    def set_corerain_bridge(self, bridge) -> None:
+        """接入加速卡桥接器（未配置 CORERAIN_STREAMS 时为 None，行为不变）"""
+        self._corerain_bridge = bridge
 
     @staticmethod
     def _clamp_display_interval(value: float) -> float:
@@ -2189,7 +2199,33 @@ class SelectedCameraDisplay:
                 now = time.time()
                 frame_to_push = frame
                 enabled_types = [dtype for dtype, enabled in display_types.items() if enabled]
-                if results and enabled_types:
+                # N460H：卡侧框直接覆盖在本地帧上（坐标按当前帧还原，无需缩放）
+                overlay_done = False
+                bridge = self._corerain_bridge
+                if bridge is not None and enabled_types and bridge.is_managed(camera_id):
+                    try:
+                        ext = bridge.display_results(camera_id, enabled_types)
+                    except Exception as e:
+                        ext = None
+                        logger.debug(f"SelectedCameraDisplay {camera_id} corerain overlay error: {e}")
+                    if ext is not None:
+                        ext_results, ext_size = ext
+                        overlay_done = True
+                        if ext_results:
+                            if now - self._overlay_dbg_ts >= 2.0 and os.environ.get("CORERAIN_OVERLAY_LOG"):
+                                self._overlay_dbg_ts = now
+                                logger.info(
+                                    "[corerain overlay] %s size=%s frame=%dx%d boxes=%s",
+                                    camera_id, ext_size, frame.shape[1], frame.shape[0],
+                                    {k: len(v.get("boxes") or []) for k, v in ext_results.items()},
+                                )
+                            draw_results = self._scale_results_to_frame(
+                                ext_results, ext_size, (frame.shape[1], frame.shape[0])
+                            )
+                            frame_to_push = MultiDetector._annotate_frame(
+                                frame.copy(), draw_results, camera_id, enabled_types
+                            )
+                if not overlay_done and results and enabled_types:
                     draw_results = self._scale_results_to_frame(
                         results, results_size, (frame.shape[1], frame.shape[0])
                     )
@@ -2259,6 +2295,15 @@ class SelectedCameraDisplay:
                     continue
 
                 types_to_detect = [dtype for dtype, enabled in display_types.items() if enabled]
+
+                # N460H：该相机的检测由加速卡负责，本地不再加载模型/推理
+                # （主画面框由 display 线程直接取卡侧结果，见 _corerain_bridge.display_results）
+                if self._corerain_bridge is not None and self._corerain_bridge.is_managed(camera_id):
+                    with self._lock:
+                        self._last_detection_results = {}
+                        self._last_detection_size = None
+                        self._overlay_expires_at = 0.0
+                    continue
 
                 # 远端相机：主画面对框改由 worker 推理（云端/节点模式），本地无模型也能画框
                 rd = self._remote_detector

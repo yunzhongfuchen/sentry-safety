@@ -38,9 +38,9 @@ class DetectionCache:
             self._latest[stream_id] = (time.time(), boxes)
             self.received += 1
 
-    def get(self, stream_id: str, max_age: float = 2.0) -> Optional[List[dict]]:
-        """取最新检测框；stream_id 以 '*' 结尾时按前缀匹配（host_stream 的
-        stream_id 形如 ``1_1999281863``，末段是每次启动都会变的随机数）"""
+    def peek(self, stream_id: str, max_age: float = 2.0) -> Optional[Tuple[float, List[dict]]]:
+        """取最新检测框及其到达时间；stream_id 以 '*' 结尾时按前缀匹配
+        （host_stream 的 stream_id 形如 ``1_1999281863``，末段每次启动都会变）"""
         now = time.time()
         prefix = stream_id[:-1] if stream_id.endswith("*") else None
         with self._lock:
@@ -57,7 +57,12 @@ class DetectionCache:
         ts, boxes = item
         if now - ts > max_age:
             return None
-        return boxes
+        return ts, boxes
+
+    def get(self, stream_id: str, max_age: float = 2.0) -> Optional[List[dict]]:
+        """取最新检测框（只要框，不要时间戳）"""
+        item = self.peek(stream_id, max_age)
+        return item[1] if item else None
 
     def snapshot(self, stream_id: str = "") -> dict:
         """调试用：返回各流最新一帧的原始检测框"""

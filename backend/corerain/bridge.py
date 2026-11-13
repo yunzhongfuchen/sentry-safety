@@ -70,6 +70,13 @@ class CorerainBridge:
         self.last_labels: Dict[str, int] = {}
         self._ticks = 0
         self._warned: set = set()
+        # 主画面叠加缓存：camera_id -> ((卡侧时间戳, 类型元组), 结果, (w,h))
+        self._overlay_cache: Dict[str, tuple] = {}
+        # 叠加诊断计数
+        self.overlay_calls = 0
+        self.overlay_none = 0
+        self.overlay_empty = 0
+        self.overlay_types: Dict[str, int] = {}
 
     # ---------- 生命周期 ----------
     def start(self) -> None:
@@ -99,7 +106,70 @@ class CorerainBridge:
             "no_schedule": self.no_schedule,
             "raw_empty": self.raw_empty,
             "errors": self.errors,
+            "overlay_calls": self.overlay_calls,
+            "overlay_none": self.overlay_none,
+            "overlay_empty": self.overlay_empty,
+            "overlay_types": self.overlay_types,
         }
+
+    # ---------- 主画面叠加 ----------
+    def is_managed(self, camera_id: str) -> bool:
+        """该相机的检测是否由加速卡负责（此时本地推理应当让位）"""
+        return camera_id in self.stream_map
+
+    def display_results(self, camera_id: str, dtypes: List[str]):
+        """供监控页主画面画框使用。
+
+        与告警链路解耦：直接取卡侧最新一批框，按**当前显示帧**的尺寸还原坐标，
+        因此不存在时间轴漂移/缩放错位；只有卡侧来了新结果才重新计算（≤25 次/秒）。
+        返回 ``(results, (width, height))``，结果结构与 ``safety_detector.judge`` 一致，
+        可直接交给 ``MultiDetector._annotate_frame``。
+        """
+        stream_id = self.stream_map.get(camera_id)
+        if not stream_id:
+            return None
+        self.overlay_calls += 1
+        item = cache.peek(stream_id, max_age=1.5)
+        if item is None:
+            self.overlay_none += 1
+            return None
+        ts, boxes = item
+        frame = self.camera_manager.get_latest_frame(camera_id)
+        if frame is None:
+            self.overlay_none += 1
+            return None
+
+        cache_key = (round(ts, 3), tuple(dtypes))
+        cached = self._overlay_cache.get(camera_id)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
+
+        height, width = frame.shape[:2]
+        schedules = self.multi_detector._schedules.get(camera_id, {})
+        results: Dict[str, dict] = {}
+        for dtype in dtypes:
+            schedule = schedules.get(dtype)
+            if schedule is None:
+                continue
+            raw = self._build_raw(dtype, boxes, width, height)
+            if not raw:
+                continue
+            try:
+                roi_map = {dtype: (schedule.roi, schedule.roi_invert)} if schedule.roi else None
+                result = self.safety_detector.judge([dtype], raw, frame, roi_map).get(dtype)
+            except Exception as exc:  # 叠加失败不影响告警链路
+                logger.debug("corerain overlay %s/%s failed: %s", camera_id, dtype, exc)
+                continue
+            if result and result.get("boxes"):
+                results[dtype] = result
+
+        size = (width, height)
+        self._overlay_cache[camera_id] = (cache_key, results, size)
+        if not results:
+            self.overlay_empty += 1
+        for key in results:
+            self.overlay_types[key] = self.overlay_types.get(key, 0) + 1
+        return results, size
 
     # ---------- 内部 ----------
     def _class_index(self, model: dict) -> Dict[str, int]:
