@@ -115,9 +115,10 @@ public:
             if (x2 <= x1 || y2 <= y1) {
                 continue;
             }
-            YoloPostHelper::pushNormBox(
+            // 预处理为 letterbox，坐标需先减去留边再归一化
+            YoloPostHelper::pushNormBoxCtx(
                 out_box, x1, y1, x2, y2, det.score, det.class_id,
-                ctx.input_w, ctx.input_h, labels, label_count);
+                ctx, labels, label_count);
         }
 
         if (DebugLogControl::enabled()) {

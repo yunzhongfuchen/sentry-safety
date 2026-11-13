@@ -341,6 +341,43 @@ docker exec rbaidev bash -lc 'cd /w && ./build.sh'
 # 产物 bin/soc_stream_service（aarch64）→ scp 到卡 /opt/soc_stream_service/
 ```
 
+### 9.7 检测“效果不对”的两个真凶（2026-11-13 定位并修复）
+
+**真凶一：两侧各解各的文件，时间轴漂移**
+
+卡侧按 `target_fps=25` 追帧、后端相机按源帧率 23.04 播放同一个 `huagong-h265.mp4`，
+相对漂移约 2.5 帧/秒 —— 几十秒后卡侧看到的是完全不同的画面，框自然“飘到墙上”。
+坐标映射本身没有问题（静态帧验证框精确套住目标）。
+
+修法：起一路本地 RTSP 回放当日唯一信源（`backend/corerain/tools/rtsp_relay.sh`，
+mediamtx + ffmpeg 循环推流），卡侧 `input_url` 与后端相机 source 都指向
+`rtsp://127.0.0.1:8554/live`。真实 RTSP 摄像头本来就只有一路信号，不存在该问题。
+
+**真凶二：卡侧预处理是「拉伸」，模型是「留边（letterbox）」训的**
+
+官方 `soc_side/src/infer_pipeline.hpp` 用 `libyuv::NV12Scale` 把 1920×1080 直接拉成
+640×640，人脸和人体被纵向压扁 44%。同一帧对照：
+
+| 预处理 | 结果（gas station 静态帧） |
+|---|---|
+| 拉伸 | `no_vest 0.69` + `fire 0.40`（把穿反光衣的人判成火），漏掉安全帽 |
+| 留边 | `no_vest 0.73`、`no_helmet 0.70`、`vest 0.44` |
+
+修法（三处，都已落到 `backend/corerain/soc_patch/`）：
+
+1. `infer_pipeline.hpp`：等比缩放到 640×360 居中、四周填充 114 灰，再 `NV12ToRAW`
+   写进模型输入的偏移位置。
+2. `yolo_infer.hpp`：`finishDetector(boxes, conf, src_w, src_h)` 把原始帧尺寸透传，
+   `YoloPostprocessContext` 增加 `src_w/src_h`。
+3. `postprocess_types.hpp`：新增 `pushNormBoxCtx()`，先减留边再按有效区域归一化；
+   三个 post 处理（joint9 / v11 / v5）统一走它。
+
+修后卡侧与留边 ONNX 的框位置误差 <0.01、置信度差 ≤0.06（int8 量化损失）。
+
+**踩坑提醒**：`/opt/rtsp/run.sh` 看门狗会在 10 秒内把正式视频推流重新拉起来，
+做静态帧测试前必须先停掉它，否则两路 publisher 抢同一个 path，卡侧表现为
+`in_fps` 掉到 3、`q_gop` 堆积。
+
 ## 10. 参考资料
 
 
