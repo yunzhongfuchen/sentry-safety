@@ -56,6 +56,9 @@ class CorerainBridge:
         self.stream_map = stream_map
         self.interval = max(0.1, interval)
         self.max_age = max_age
+        # 卡侧 OSD 模式：相机源直接使用 soc_stream_service 推出的带框视频流
+        # （rtsp://.../infer），画面与框天然同帧，后端不再二次叠加
+        self.osd_mode = os.environ.get("CORERAIN_OSD", "0").strip().lower() in ("1", "true", "yes", "on")
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self.frames_injected = 0

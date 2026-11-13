@@ -643,6 +643,7 @@ def init_components():
         stream_recover_monitor = StreamRecoverMonitor(
             camera_manager=camera_manager,
             settings_provider=lambda: _global_settings,
+            detector=multi_detector,
         )
         stream_recover_monitor.start()
     except Exception as e:
@@ -2202,7 +2203,10 @@ class SelectedCameraDisplay:
                 # N460H：卡侧框直接覆盖在本地帧上（坐标按当前帧还原，无需缩放）
                 overlay_done = False
                 bridge = self._corerain_bridge
-                if bridge is not None and enabled_types and bridge.is_managed(camera_id):
+                # OSD 模式下相机源本身就是卡侧推出的带框视频，再叠加会画两遍
+                if bridge is not None and bridge.osd_mode and bridge.is_managed(camera_id):
+                    overlay_done = True
+                if bridge is not None and not overlay_done and enabled_types and bridge.is_managed(camera_id):
                     try:
                         ext = bridge.display_results(camera_id, enabled_types)
                     except Exception as e:
