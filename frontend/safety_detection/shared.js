@@ -66,7 +66,9 @@ const _BUILTIN_DETECTION_TYPES = [
     { key: 'fire', label: '明火', color: '#ef4444' },
     { key: 'smoke', label: '烟雾', color: '#f97316' },
     { key: 'uniform', label: '工服', color: '#22c55e' },
-    { key: 'mask', label: '口罩', color: '#0ea5e9' },
+    { key: 'helmet', label: '未戴安全帽', color: '#e7b604' },
+    { key: 'mask', label: '未戴口罩', color: '#0ea5e9' },
+    { key: 'vest', label: '未穿反光背心', color: '#51cf66' },
     { key: 'cigarette', label: '吸烟', color: '#a855f7' },
     { key: 'sleep', label: '睡岗', color: '#eab308' },
 ];

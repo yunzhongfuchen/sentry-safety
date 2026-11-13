@@ -12,7 +12,20 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 #include <vector>
+
+// 是否保留正类（0 helmet / 2 mask / 4 vest）的输出。
+// 默认关闭：只输出负类与单类，画面与回传都不含"已合规"的框。
+inline bool keepPositiveClass()
+{
+    static const bool keep = []() {
+        const char* v = std::getenv("CORERAIN_KEEP_POSITIVE");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    return keep;
+}
 
 class YoloV11Joint9Post : public YoloPostBase {
 public:
@@ -66,6 +79,13 @@ public:
                 }
             }
             if (max_score <= confidence_threshold || max_class < 0) {
+                continue;
+            }
+            // 9 类里 0/2/4 是正类（戴了安全帽 / 戴了口罩 / 穿了反光背心），
+            // 属于合规状态，不需要上报也不需要画框；默认只保留负类 1/3/5
+            // 与单类 6/7/8。需要连正类一起看时置 CORERAIN_KEEP_POSITIVE=1。
+            if (!keepPositiveClass() &&
+                (max_class == 0 || max_class == 2 || max_class == 4)) {
                 continue;
             }
 
