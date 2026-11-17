@@ -19,7 +19,10 @@
 #include <vector>
 
 #include "httplib.h"
+#include "nv12_frame.hpp"
 #include "yolo_postprocess/postprocess_types.hpp"
+
+#include <libyuv.h>
 
 class DetReporter {
 public:
@@ -67,8 +70,12 @@ public:
     bool enabled() const { return enabled_.load(); }
 
     // 推理线程调用：只做入队，绝不阻塞
+    // frame 非空时按 kThumbIntervalMs 限频附带一张缩略图（NV12 原始字节，
+    // base64），后端用它作为该帧的证据图 —— 这样才能保证「判定用的框」与
+    // 「证据帧」来自同一帧，不受 RTSP 管道延迟影响。
     void push(const std::string& stream_id, uint64_t seq,
-              const std::vector<YolovxBoxOutput>& boxes)
+              const std::vector<YolovxBoxOutput>& boxes,
+              const Nv12Frame* frame = nullptr)
     {
         if (!enabled_.load()) {
             return;
@@ -96,12 +103,34 @@ public:
                           static_cast<double>(b.w), static_cast<double>(b.h));
             payload += item;
         }
-        payload += "]}";
+        payload += "]";
+
+        if (frame != nullptr && frame->valid()) {
+            long long last = last_thumb_ms_.load();
+            if (now_ms - last >= kThumbIntervalMs &&
+                last_thumb_ms_.compare_exchange_strong(last, now_ms)) {
+                int thumb_w = 0;
+                int thumb_h = 0;
+                std::string thumb = makeThumb(*frame, thumb_w, thumb_h);
+                if (!thumb.empty()) {
+                    char meta[80];
+                    std::snprintf(meta, sizeof(meta), ",\"thumb_w\":%d,\"thumb_h\":%d,\"thumb\":\"",
+                                  thumb_w, thumb_h);
+                    payload += meta;
+                    payload += thumb;
+                    payload += "\"";
+                }
+            }
+        }
+        payload += "}";
 
         std::lock_guard<std::mutex> lock(mtx_);
-        if (queue_.size() >= kMaxQueue) {
-            queue_.pop_front();
-            dropped_.fetch_add(1);
+        // 只保留最新一帧：POST 吞吐跟不上 25fps 时（实测积压 700ms+），
+        // 队列里的旧条目只会让后端把几秒前的框当成当前的框，表现为
+        // 告警类型与证据帧完全对不上。后端只需要最新结果，中间帧丢弃无影响。
+        if (!queue_.empty()) {
+            dropped_.fetch_add(queue_.size());
+            queue_.clear();
         }
         queue_.emplace_back(std::move(payload));
         cv_.notify_one();
@@ -125,6 +154,67 @@ public:
 
 private:
     static constexpr size_t kMaxQueue = 128;
+    // 缩略图限频：后端判定 5 次/秒足够，再多只是浪费带宽
+    static constexpr long long kThumbIntervalMs = 200;
+    static constexpr int kThumbWidth = 640;
+
+    static std::string base64Encode(const uint8_t* data, size_t len)
+    {
+        static const char kTable[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve((len + 2) / 3 * 4);
+        size_t i = 0;
+        for (; i + 2 < len; i += 3) {
+            const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                               (static_cast<uint32_t>(data[i + 1]) << 8) |
+                               static_cast<uint32_t>(data[i + 2]);
+            out.push_back(kTable[(v >> 18) & 63]);
+            out.push_back(kTable[(v >> 12) & 63]);
+            out.push_back(kTable[(v >> 6) & 63]);
+            out.push_back(kTable[v & 63]);
+        }
+        if (i < len) {
+            uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+            if (i + 1 < len) {
+                v |= static_cast<uint32_t>(data[i + 1]) << 8;
+            }
+            out.push_back(kTable[(v >> 18) & 63]);
+            out.push_back(kTable[(v >> 12) & 63]);
+            out.push_back(i + 1 < len ? kTable[(v >> 6) & 63] : '=');
+            out.push_back('=');
+        }
+        return out;
+    }
+
+    // NV12 等比缩到 kThumbWidth 宽，返回 base64
+    static std::string makeThumb(const Nv12Frame& frame, int& out_w, int& out_h)
+    {
+        if (frame.width <= 0 || frame.height <= 0) {
+            return {};
+        }
+        int dst_w = frame.width < kThumbWidth ? frame.width : kThumbWidth;
+        dst_w &= ~1;
+        int dst_h = static_cast<int>(frame.height * (static_cast<double>(dst_w) / frame.width));
+        dst_h &= ~1;
+        if (dst_w <= 0 || dst_h <= 0) {
+            return {};
+        }
+        std::vector<uint8_t> buf(static_cast<size_t>(dst_w) * dst_h * 3 / 2);
+        uint8_t* dst_y = buf.data();
+        uint8_t* dst_uv = dst_y + static_cast<size_t>(dst_w) * dst_h;
+        const int ret = libyuv::NV12Scale(
+            frame.yPlane(), frame.y_stride, frame.uvPlane(), frame.uv_stride,
+            frame.width, frame.height,
+            dst_y, dst_w, dst_uv, dst_w,
+            dst_w, dst_h, libyuv::kFilterBox);
+        if (ret != 0) {
+            return {};
+        }
+        out_w = dst_w;
+        out_h = dst_h;
+        return base64Encode(buf.data(), buf.size());
+    }
 
     DetReporter() = default;
 
@@ -165,6 +255,7 @@ private:
     std::atomic<uint64_t> dropped_{0};
     std::atomic<uint64_t> sent_{0};
     std::atomic<uint64_t> failed_{0};
+    std::atomic<long long> last_thumb_ms_{0};
     std::deque<std::string> queue_;
     std::mutex mtx_;
     std::condition_variable cv_;

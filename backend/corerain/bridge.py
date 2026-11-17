@@ -23,8 +23,12 @@
 import logging
 import os
 import threading
+from collections import deque
 import time
 from typing import Dict, List, Optional
+
+import cv2
+import numpy as np
 
 from backend.corerain.receiver import cache
 from backend.detection_registry import registry
@@ -48,14 +52,30 @@ def _parse_stream_map(spec: str) -> Dict[str, str]:
 
 class CorerainBridge:
     def __init__(self, camera_manager, multi_detector, safety_detector,
-                 stream_map: Dict[str, str], interval: float = 0.5,
-                 max_age: float = 2.0):
+                 stream_map: Dict[str, str], interval: float = 0.2,
+                 max_age: float = 0.3):
         self.camera_manager = camera_manager
         self.multi_detector = multi_detector
         self.safety_detector = safety_detector
         self.stream_map = stream_map
-        self.interval = max(0.1, interval)
+        self.interval = max(0.05, interval)
+        # 只接受足够「新鲜」的卡侧结果：判定用的框必须和这一帧大致同时。
+        # 原来 2.0 秒的容忍度会让几秒前的框落到当前帧上（素材 4 秒换场景时
+        # 表现为记录类型与证据帧完全对不上）。
         self.max_age = max_age
+        # 后端解码 /infer 流时，帧到达本地比卡侧推理完那一刻晚约 1 秒
+        # （编码 → mediamtx 转发 → 解码缓冲）。而卡侧结果几乎零延迟到达，
+        # 直接用「最新框」配「最新帧」等于把 1 秒前的检测画到现在的画面上。
+        # 这里按同样的延迟取框，让框与帧回到同一时刻。
+        try:
+            self.frame_delay = float(os.environ.get("CORERAIN_FRAME_DELAY", "1.0"))
+        except ValueError:
+            self.frame_delay = 1.0
+        # camera_id -> deque[(卡侧结果到达时刻, 框列表)]，用于延迟取框
+        self._history: Dict[str, deque] = {}
+        # camera_id -> 已判过的缩略图时间戳（同一封不重复判）
+        self._last_thumb_ts: Dict[str, float] = {}
+        self.thumb_frames = 0
         # 卡侧 OSD 模式：相机源直接使用 soc_stream_service 推出的带框视频流
         # （rtsp://.../infer），画面与框天然同帧，后端不再二次叠加
         self.osd_mode = os.environ.get("CORERAIN_OSD", "0").strip().lower() in ("1", "true", "yes", "on")
@@ -101,6 +121,8 @@ class CorerainBridge:
         return {
             "streams": self.stream_map,
             "interval": self.interval,
+            "frame_delay": self.frame_delay,
+            "thumb_frames": self.thumb_frames,
             "frames_injected": self.frames_injected,
             "judge_calls": self.judge_calls,
             "last_boxes": self.last_boxes,
@@ -134,7 +156,7 @@ class CorerainBridge:
         if not stream_id:
             return None
         self.overlay_calls += 1
-        item = cache.peek(stream_id, max_age=1.5)
+        item = cache.peek(stream_id, max_age=0.3)
         if item is None:
             self.overlay_none += 1
             return None
@@ -220,9 +242,38 @@ class CorerainBridge:
             return False
         return True
 
-    def _build_raw(self, dtype: str, boxes: List[dict], width: int, height: int) -> Dict[str, List[dict]]:
-        """归一化检测框 -> registry raw 格式（按 dtype 的模型逐个灌入）"""
+    def _rule_classes(self, dtype: str) -> set:
+        """该类型规则真正关心的类别 id 集合。
+
+        同一个 9 类模型被 6 个类型共用，如果只按「框的 label 在模型类别表里」
+        灌入，fire 的框也会进 vest 的 raw，judge 取最大置信度就会把火判成
+        「未穿反光背心」（实测记录类型与证据帧上的框张冠李戴就是这个原因）。
+        """
         type_def = registry.get(dtype) or {}
+        ids: set = set()
+
+        def walk(node) -> None:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key in ("classes", "class_ids") and isinstance(value, list):
+                        for item in value:
+                            try:
+                                ids.add(int(item))
+                            except (TypeError, ValueError):
+                                continue
+                    else:
+                        walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(type_def.get("rule") or {})
+        return ids
+
+    def _build_raw(self, dtype: str, boxes: List[dict], width: int, height: int) -> Dict[str, List[dict]]:
+        """归一化检测框 -> registry raw 格式（只保留该类型关心的类别）"""
+        type_def = registry.get(dtype) or {}
+        allowed = self._rule_classes(dtype)
         raw: Dict[str, List[dict]] = {}
         for model in type_def.get("models") or []:
             index_by_name = self._class_index(model)
@@ -233,6 +284,8 @@ class CorerainBridge:
                 label = str(box.get("label"))
                 class_id = index_by_name.get(label)
                 if class_id is None:
+                    continue
+                if allowed and class_id not in allowed:
                     continue
                 x = float(box.get("x", 0.0)) * width
                 y = float(box.get("y", 0.0)) * height
@@ -252,15 +305,74 @@ class CorerainBridge:
                 raw[model.get("model_path")] = items
         return raw
 
+    @staticmethod
+    def _decode_thumb(thumb) -> Optional[np.ndarray]:
+        """卡侧缩略图（NV12 原始字节）-> BGR 帧。
+
+        这是与检测框同属一封 payload 的那一帧，直接当证据帧用，
+        不需要任何时间补偿。
+        """
+        if not thumb:
+            return None
+        try:
+            width, height, data = thumb
+            need = width * height * 3 // 2
+            if width <= 0 or height <= 0 or len(data) < need:
+                return None
+            arr = np.frombuffer(data[:need], dtype=np.uint8).reshape(height * 3 // 2, width)
+            return cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_NV12)
+        except Exception:
+            return None
+
+    def _delayed_boxes(self, camera_id: str, ts: float,
+                       boxes: List[dict]) -> Optional[List[dict]]:
+        """按 frame_delay 取与当前帧同一时刻的框。
+
+        后端解码 /infer 流（编码 → mediamtx → 解码）有固定管道延迟，实测约
+        1 秒；卡侧结果几乎零延迟到达。直接用「最新框」配「最新帧」，等于把
+        1 秒前的检测画到现在的画面上，素材 4 秒切场景时就会张冠李戴。
+        """
+        hist = self._history.get(camera_id)
+        if hist is None:
+            hist = deque(maxlen=400)
+            self._history[camera_id] = hist
+        if not hist or hist[-1][0] != ts:
+            hist.append((ts, boxes))
+        if self.frame_delay <= 0:
+            return boxes
+        target = ts - self.frame_delay
+        chosen: Optional[List[dict]] = None
+        for item_ts, item_boxes in hist:
+            if item_ts <= target:
+                chosen = item_boxes
+            else:
+                break
+        return chosen
+
     def _inject_camera(self, camera_id: str, stream_id: str) -> None:
-        boxes = cache.get(stream_id, self.max_age)
-        if boxes is None:
+        item = cache.peek_full(stream_id, self.max_age)
+        if item is None:
             self.cache_miss += 1
             return
-        frame = self.camera_manager.get_latest_frame(camera_id)
-        if frame is None:
-            self.frame_miss += 1
+        ts, boxes, thumb = item
+        if self._last_thumb_ts.get(camera_id) == ts:
+            # 同一封已经判过，别重复判（缩略图限频在 5 次/秒）
             return
+        frame = self._decode_thumb(thumb)
+        if frame is not None:
+            # 卡侧随框回传的那一帧，框与画面天然同帧，不需要时间补偿
+            self._last_thumb_ts[camera_id] = ts
+            self.thumb_frames += 1
+        else:
+            boxes = self._delayed_boxes(camera_id, ts, boxes)
+            if boxes is None:
+                # 历史还没攒够一个延迟窗（刚启动），先不注入，避免又用错位结果
+                self.cache_miss += 1
+                return
+            frame = self.camera_manager.get_latest_frame(camera_id)
+            if frame is None:
+                self.frame_miss += 1
+                return
 
         height, width = frame.shape[:2]
         now = time.time()
@@ -336,9 +448,13 @@ def maybe_start(camera_manager, multi_detector, safety_detector, log=None) -> Op
             log("CORERAIN_STREAMS 配置为空或格式不正确，跳过加速卡接入", "warning")
         return None
     try:
-        interval = float(os.getenv("CORERAIN_INTERVAL", "0.5"))
+        interval = float(os.getenv("CORERAIN_INTERVAL", "0.2"))
     except ValueError:
-        interval = 0.5
+        interval = 0.2
+    try:
+        max_age = float(os.getenv("CORERAIN_MAX_AGE", "0.3"))
+    except ValueError:
+        max_age = 0.3
 
     # 这些相机的检测由加速卡负责，关闭本地推理，避免重复推理/重复告警
     for camera_id in stream_map:
@@ -347,7 +463,7 @@ def maybe_start(camera_manager, multi_detector, safety_detector, log=None) -> Op
             multi_detector.mark_externally_managed(camera_id, dtypes)
 
     _started = CorerainBridge(camera_manager, multi_detector, safety_detector,
-                              stream_map, interval=interval)
+                              stream_map, interval=interval, max_age=max_age)
     _started.start()
     try:
         from backend.corerain import receiver as _receiver
