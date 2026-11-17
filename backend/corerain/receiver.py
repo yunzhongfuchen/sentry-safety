@@ -32,6 +32,12 @@ class DetectionCache:
         self._lock = threading.Lock()
         # (到达时刻, 框列表, 缩略图 (w, h, nv12 bytes) 或 None)
         self._latest: Dict[str, Tuple[float, List[dict], object]] = {}
+        # 最近一封「带缩略图」的完整 payload。
+        # 卡侧缩略图限频 200ms，而框是 25fps；如果只保留 _latest，
+        # 后续不带图的封会把 thumb 冲成 None，判定就退回「后端解码帧 +
+        # 猜延迟」的老路（实测 7/8 的记录都掉进去了）。这里单独留一份
+        # 带图的封，保证「框 + 画」永远出自同一封。
+        self._thumb_latest: Dict[str, Tuple[float, List[dict], object]] = {}
         # 卡侧 payload 里的 ts_ms（卡侧入队时刻）与本地接收时刻的差，
         # 用来判断上报链路有没有积压：正常应 < 100ms，上千 ms 说明队列在堆积
         self._lag_ms: Dict[str, float] = {}
@@ -47,16 +53,19 @@ class DetectionCache:
             if ts_ms:
                 self._lag_ms[stream_id] = now * 1000.0 - float(ts_ms)
             if thumb is not None:
+                self._thumb_latest[stream_id] = (now, boxes, thumb)
                 self.thumb_received += 1
             self.received += 1
 
-    def _find(self, stream_id: str):
+    def _find(self, stream_id: str, table: Optional[Dict] = None):
+        """按 stream_id 取值；以 '*' 结尾时前缀匹配（取到达时刻最新的）"""
+        table = self._latest if table is None else table
         prefix = stream_id[:-1] if stream_id.endswith("*") else None
         with self._lock:
             if prefix is None:
-                return self._latest.get(stream_id)
+                return table.get(stream_id)
             item = None
-            for key, value in self._latest.items():
+            for key, value in table.items():
                 if key.startswith(prefix):
                     if item is None or value[0] > item[0]:
                         item = value
@@ -74,13 +83,22 @@ class DetectionCache:
         return ts, boxes
 
     def peek_full(self, stream_id: str, max_age: float = 2.0):
-        """取最新一帧的「框 + 卡侧缩略图」。缩略图与框同属一封 payload，
-        用它当证据帧才能保证类型与画面是同帧的。"""
-        item = self._find(stream_id)
+        """取「框 + 卡侧缩略图」，优先用最近一封**带图**的 payload。
+
+        框和缩略图必须同属一封，否则又会变成「拿最新的框配旧的画」。
+        带图的封每 200ms 才有一封（卡侧限频），这里直接以它为准；
+        完全没有带图的封时才回退到最新一封（thumb 为 None，由调用方
+        走延迟补偿的老路）。"""
+        item = self._find(stream_id, self._thumb_latest)
+        if item is None:
+            item = self._find(stream_id)
         if item is None:
             return None
         ts, boxes, thumb = item
-        if time.time() - ts > max_age:
+        # 缩略图是 5 次/秒，比框稀疏，过期阈值要放宽一点，
+        # 否则一次抖动就把判定打回延迟补偿的路径
+        limit = max(max_age, 0.8) if thumb is not None else max_age
+        if time.time() - ts > limit:
             return None
         return ts, boxes, thumb
 

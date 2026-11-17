@@ -6,11 +6,13 @@
 
 import logging
 import os
+import re
 import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
@@ -29,46 +31,81 @@ MAX_VLM_REVIEW_FRAMES = 5
 REMOTE_OFFLINE_PROBE_BASE_S = 15.0
 REMOTE_OFFLINE_PROBE_MAX_S = 300.0
 
-# CJK 字体候选路径（Windows 开发机 / Linux 部署环境）
+# CJK 字体候选路径（Windows 开发机 / 仓库自带 / Linux 部署环境）
+# Linux 上按系统路径找不到中文字体时，标签会静默退化成英文 —— 卡侧 N460H
+# 部署时就踩过这个坑，所以这里把 openEuler 自带 DroidSansFallback 也列进来。
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _CJK_FONT_CANDIDATES = [
     "C:/Windows/Fonts/msyh.ttc",
     "C:/Windows/Fonts/simhei.ttf",
+    # 仓库自带字体是子集化的 OTF，部分 FreeType 版本会报 hmtx 缺失，只能当兜底
+    str(_PROJECT_ROOT / "fonts" / "NotoSansCJKsc-Regular.otf"),
+    "/usr/share/fonts/google-droid-fonts/DroidSansFallback.ttf",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 ]
 _cjk_font_cache: Dict[int, Optional[ImageFont.FreeTypeFont]] = {}
+_cjk_font_warned = False
 
 
 def _get_cjk_font(size: int) -> Optional[ImageFont.FreeTypeFont]:
     """加载 CJK 字体（按尺寸缓存）。找不到时返回 None，调用方回退英文标签。"""
+    global _cjk_font_warned
     if size in _cjk_font_cache:
         return _cjk_font_cache[size]
     font = None
+    errors = []
     for path in _CJK_FONT_CANDIDATES:
-        if os.path.exists(path):
-            try:
-                font = ImageFont.truetype(path, size)
-                break
-            except Exception:
-                continue
+        if not os.path.exists(path):
+            continue
+        try:
+            font = ImageFont.truetype(path, size)
+            break
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+            continue
+    if font is None and not _cjk_font_warned:
+        # 只提醒一次：中文标签会退化成英文，但检测链路正常
+        _cjk_font_warned = True
+        logger.warning("未找到可用中文字体，证据帧标签将回退英文。尝试记录: %s", errors)
     _cjk_font_cache[size] = font
     return font
 
 
 def _draw_labels_pil(frame_bgr: np.ndarray, text_items: list, font) -> np.ndarray:
     """用 PIL 在帧上绘制中文标签（cv2.putText 不支持中文）。
+
+    数值部分单独用 cv2 画：Linux 上能用的兜底字体（DroidSansFallback）
+    只有 CJK 字形、没有 ASCII 数字，混在一起会把 "0.79" 渲染成方块。
     text_items: [(zh_text, x1, y1, color_bgr), ...]
     """
     pil_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(pil_img)
+    numbers = []  # (文本, x, y, rgb)
     for text, x1, y1, bgr in text_items:
         color_rgb = (int(bgr[2]), int(bgr[1]), int(bgr[0]))
+        match = re.match(r"^(.*?)\s+([\d.]+)$", str(text))
+        zh, num = (match.group(1), match.group(2)) if match else (str(text), "")
         pos = (x1 + 3, max(0, y1 - 20))
-        tb = draw.textbbox(pos, text, font=font)
-        draw.rectangle([tb[0] - 3, tb[1] - 2, tb[2] + 3, tb[3] + 2], fill=color_rgb)
-        draw.text(pos, text, font=font, fill=(255, 255, 255))
-    return cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+        if zh:
+            tb = draw.textbbox(pos, zh, font=font)
+        else:
+            tb = (pos[0], pos[1], pos[0], pos[1] + 14)
+        num_w = 0
+        if num:
+            (num_w, _), _ = cv2.getTextSize(num, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            num_w += 6
+        draw.rectangle([tb[0] - 3, tb[1] - 2, tb[2] + 3 + num_w, tb[3] + 2], fill=color_rgb)
+        if zh:
+            draw.text(pos, zh, font=font, fill=(255, 255, 255))
+        if num:
+            numbers.append((num, int(tb[2]) + 5, int(tb[3]) - 1))
+    out = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    for num, nx, ny in numbers:
+        cv2.putText(out, num, (nx, ny), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+    return out
 
 
 @dataclass
@@ -464,6 +501,31 @@ class MultiDetector:
             self.remote_detector.submit_detect(camera_id, due_types)
         except Exception as e:
             logger.error(f"remote dispatch error for {camera_id}: {e}")
+
+    def force_remote_probe(self, camera_id: str) -> bool:
+        """立刻给某路远端相机发一次 /detect（不改变采样网格）。
+
+        平台点播受理后上游只推 5~15 秒就静默停推，等采样网格排到这一路时流早就没了；
+        所以补流成功后要马上捅一次请求，让 worker 在这段窗口内把流吃进来。
+        """
+        remote_detector = getattr(self, "remote_detector", None)
+        if remote_detector is None or not remote_detector.is_remote(camera_id):
+            return False
+        now = time.time()
+        with self._lock:
+            schedules = self._schedules.get(camera_id, {}) or {}
+            due_types = [d for d, s in schedules.items()
+                         if not s.externally_managed
+                         and not self._is_in_cooldown_unlocked(camera_id, d, now)]
+        due_types = [d for d in due_types if not remote_detector.is_busy(camera_id, d)]
+        if not due_types:
+            return False
+        try:
+            remote_detector.submit_detect(camera_id, due_types)
+        except Exception as e:
+            logger.error(f"force remote probe failed for {camera_id}: {e}")
+            return False
+        return True
 
     # ------------------------------------------------------------------
     # 摄像头注册
