@@ -31,10 +31,19 @@ if exist "C:\ProgramData\anaconda3\envs\py312\python.exe" (
     goto :found_python
 )
 
+rem 每个 where python 的候选先用 --version 实测，跳过微软商店占位程序
 for /f "delims=" %%i in ('where python 2^>nul') do (
     if not defined PY_EXE (
-        set "PY_EXE=%%i"
-        goto :found_python
+        "%%i" --version >nul 2>&1
+        if not errorlevel 1 set "PY_EXE=%%i"
+    )
+)
+if not defined PY_EXE (
+    for /f "delims=" %%i in ('where py 2^>nul') do (
+        if not defined PY_EXE (
+            "%%i" --version >nul 2>&1
+            if not errorlevel 1 set "PY_EXE=%%i"
+        )
     )
 )
 

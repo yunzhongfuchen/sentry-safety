@@ -87,28 +87,41 @@ copy .env.example .env
 
 ---
 
-## 5. 启动
+## 5. 视频流代理（西艾氟平台摄像头取流必需）
+
+`config/cameras.json` 里的 21 路摄像头走的是本地代理子码流地址（`http://localhost:9000/live/{ResourceId}?stream_type=1`），**必须先起代理再起主服务**，否则摄像头全部拉不到流：
+
+```bash
+# Windows（新开一个命令行窗口）
+set STREAM_PROXY_BASE_URL=https://<西艾氟视频平台地址>   # 平台基础地址
+set STREAM_PROXY_AUTH=<平台 userToken>                  # 登录 Token（7 天有效，过期后可在服务运行中 POST /api/token 更新）
+python ws_to_mjpeg_proxy.py --port 9000
+```
+
+说明：
+- 代理默认端口 9000，与 `cameras.json` 里的流地址对应；改端口需同步改 `cameras.json`
+- 依赖 `httpx`、`websockets`（已含在 `requirements.txt`）
+- `GET /api/cameras` 可查看代理侧摄像头资产列表，`GET /snapshot/{ResourceId}` 可取单帧
+
+---
+
+## 6. 启动
 
 **方式一（推荐）：双击 `start.bat`**
 
-`start.bat` 里 `python.exe` 路径是开发机的，目标机需改为自己的 Python 路径：
-```bat
-start "sentry-backend" cmd /c "C:\Users\<用户名>\miniconda3\envs\py312\python.exe backend/main_multi.py > logs/main_multi.log 2>&1"
-```
-> 改法：把路径换成目标机实际的 `python.exe` 位置（`where python` 可查）；若用 venv 则是 `venv\Scripts\python.exe`。
+`start.bat` 会自动探测 Python：优先用项目内 `venv/`、`.venv/`，其次找 conda py312，最后用系统 PATH 里的 `python` / `py`（会自动跳过微软商店占位程序）。
 
 **方式二：命令行直接启动**
 ```bash
-conda activate py312
 python backend/main_multi.py
 ```
 
 启动后：
-- 后端 API：http://localhost:8000
-- 监控页面：http://localhost:8000/monitor
+- 后端 API：http://localhost:8111
+- 监控页面：http://localhost:8111/monitor
 
 ---
 
-## 6. 验证
+## 7. 验证
 
-打开 http://localhost:8000/monitor，能看到页面即成功。若 GPU 生效，日志中应有 `CUDA GPU detected and verified, using GPU mode`。
+打开 http://localhost:8111/monitor，能看到页面即成功。若 GPU 生效，日志中应有 `CUDA GPU detected and verified, using GPU mode`。

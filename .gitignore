@@ -89,3 +89,7 @@ _tmp/
 docs/acceptance_assets/
 *.tar
 *.zip
+
+# 旧机器代码快照与交付压缩包（本地备份，不入库）
+/server-code-*/
+/*.tgz
