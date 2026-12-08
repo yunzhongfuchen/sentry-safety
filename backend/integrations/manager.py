@@ -29,7 +29,10 @@ class IntegrationManager:
             try:
                 ch.send_created(record, snapshot_b64, frames_b64)
             except Exception as e:
-                logger.warning(f"Integration channel '{ch.name}' created push failed: {e}")
+                logger.warning(
+                    f"Integration channel '{ch.name}' created push failed: {e}",
+                    exc_info=True,
+                )
 
     def push_reviewed(self, record: dict) -> None:
         for ch in self.channels:
@@ -38,4 +41,7 @@ class IntegrationManager:
             try:
                 ch.send_reviewed(record)
             except Exception as e:
-                logger.warning(f"Integration channel '{ch.name}' reviewed push failed: {e}")
+                logger.warning(
+                    f"Integration channel '{ch.name}' reviewed push failed: {e}",
+                    exc_info=True,
+                )

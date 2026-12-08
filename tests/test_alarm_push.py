@@ -2,6 +2,7 @@
 
 import base64
 import json
+from contextlib import contextmanager
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -9,6 +10,17 @@ import pytest
 from backend.integrations.base import AlarmPushChannel
 from backend.integrations.webhook.channel import WebhookChannel
 from backend.integrations.manager import IntegrationManager as PushManager
+
+
+@contextmanager
+def _patched_post():
+    """patch WebhookChannel 内部的 requests.Session，yield 出 session.post 供断言。
+
+    通道实现用 `with requests.Session() as session` 发送（trust_env=False，绕开系统代理），
+    因此拦截点是 Session.post，而不是 requests.post。
+    """
+    with patch("backend.integrations.webhook.channel.requests.Session") as mock_session_cls:
+        yield mock_session_cls.return_value.__enter__.return_value.post
 
 
 def _make_record(**overrides):
@@ -79,7 +91,7 @@ class TestWebhookSend:
 
     def test_send_success_returns_true(self):
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             resp = MagicMock(status_code=200)
@@ -95,7 +107,7 @@ class TestWebhookSend:
     def test_send_http_200_but_code_nonzero_is_failure(self):
         """HTTP 200 但 body code != 0 视为失败（按文档约定）"""
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             resp = MagicMock(status_code=200)
@@ -108,7 +120,7 @@ class TestWebhookSend:
     def test_send_http_200_non_json_body_is_success(self):
         """接收方返回非 JSON 的 200 响应（如纯文本 ok）视为成功"""
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             resp = MagicMock(status_code=200)
@@ -126,7 +138,7 @@ class TestWebhookSend:
     def test_token_sent_as_authorization_header(self):
         """配置了令牌时以 Authorization 头透传（国经平台要求）"""
         ch = WebhookChannel("http://x/y", token="TOK123")
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             resp = MagicMock(status_code=200)
@@ -139,7 +151,7 @@ class TestWebhookSend:
     def test_no_token_omits_authorization_header(self):
         """没配令牌时不带 Authorization 头，保持旧行为"""
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             resp = MagicMock(status_code=200)
@@ -150,7 +162,7 @@ class TestWebhookSend:
 
     def test_send_http_error_returns_false_no_raise(self):
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             mock_post.return_value = MagicMock(status_code=500)
@@ -159,7 +171,7 @@ class TestWebhookSend:
 
     def test_send_network_error_returns_false_no_raise(self):
         ch = WebhookChannel("http://x/y")
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             mock_post.side_effect = ConnectionError("refused")
@@ -170,7 +182,7 @@ class TestWebhookSend:
         """成功/失败都通过注入的 log 回调记录，带 event_id"""
         logs = []
         ch = WebhookChannel("http://x/y", log=lambda msg, level="info": logs.append((level, msg)))
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post, \
+        with _patched_post() as mock_post, \
              patch("backend.integrations.webhook.channel.registry") as mock_reg:
             mock_reg.get.return_value = {"label": "明火"}
             ok_resp = MagicMock(status_code=200)

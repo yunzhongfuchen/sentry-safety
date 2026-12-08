@@ -365,7 +365,8 @@ class TestDingtalkTestEndpoint:
         from backend.main_multi import app
 
         client = TestClient(app)
-        with patch("backend.integrations.webhook.channel.requests.post") as mock_post:
+        with patch("backend.integrations.webhook.channel.requests.Session") as mock_session_cls:
+            mock_post = mock_session_cls.return_value.__enter__.return_value.post
             resp_ok = MagicMock(status_code=200)
             resp_ok.json.return_value = {"code": 0}
             mock_post.return_value = resp_ok

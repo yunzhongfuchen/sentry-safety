@@ -27,7 +27,7 @@ for _path in (_project_root, _backend_dir):
 
 import cv2
 import numpy as np
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse, Response, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -35,24 +35,13 @@ import uvicorn
 
 from loop_guard import LoopGuard, heartbeat_loop, install_faulthandler
 
-# 配置日志：全局默认 WARNING（抑制第三方库 info 噪音），但保留项目自身重要 info
-logging.basicConfig(
-    level=logging.WARNING,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
+# 统一日志：项目模块 INFO、第三方 WARNING，控制台 + 按天轮转文件（logs/backend.log）
+# 级别/保留天数可用环境变量 LOG_LEVEL / LIB_LOG_LEVEL / LOG_RETENTION_DAYS 覆盖
+from log_setup import setup_logging
 
-logging.basicConfig(
-    level=logging.WARNING,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
+setup_logging()
 
-# 诊断（临时）：放开检测链路 INFO 日志，定位“画框但不告警”
-for _diag_name in ("backend.safety_detection.detector_core", "backend.remote.remote_detector"):
-    logging.getLogger(_diag_name).setLevel(logging.INFO)
+logger = logging.getLogger(__name__)
 
 # 导入模块
 try:
@@ -77,6 +66,42 @@ except ImportError as e:
 
 # 创建 FastAPI 应用
 app = FastAPI(title="Sentry Multi-Camera Safety Detection API")
+
+# ── API 访问日志中间件 ──
+# 记录每个 API 请求的方法/路径/状态码/耗时；视频流与静态资源跳过防刷屏。
+# 慢请求（>2s）升级为 WARNING，方便从日志里直接捞性能问题。
+_access_logger = logging.getLogger("backend.api.access")
+_ACCESS_SKIP_PREFIXES = (
+    "/video", "/stream", "/mjpeg", "/monitor_frame", "/static",
+    "/snapshot", "/hls", "/flv", "/ws",
+)
+
+
+@app.middleware("http")
+async def _access_log_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith(_ACCESS_SKIP_PREFIXES):
+        return await call_next(request)
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        _access_logger.error(
+            "%s %s -> 500 (%.0f ms) client=%s",
+            request.method, path, elapsed_ms,
+            request.client.host if request.client else "-",
+            exc_info=True,
+        )
+        raise
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    level = logging.WARNING if elapsed_ms > 2000 else logging.INFO
+    _access_logger.log(
+        level, "%s %s -> %d (%.0f ms) client=%s",
+        request.method, path, response.status_code, elapsed_ms,
+        request.client.host if request.client else "-",
+    )
+    return response
 
 # 挂载前端静态文件
 frontend_path = Path(__file__).parent.parent / "frontend" / "safety_detection"
@@ -731,7 +756,7 @@ def _records_saver_loop():
                 data = list(detection_records)
             storage.save_records(data)
         except Exception as e:
-            logger.error(f"Failed to save records: {e}")
+            logger.error(f"Failed to save records: {e}", exc_info=True)
 
 
 def mark_records_dirty():

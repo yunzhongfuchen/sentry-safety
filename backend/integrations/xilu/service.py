@@ -43,6 +43,13 @@ class XiluApiService:
     def get_model_page(cls, current: int = 1, size: int = 10) -> dict:
         all_types = registry.all_types()
         usage_counts = cls._get_camera_algorithm_usage()
+
+        # 对外暴露白名单：只返回对接方平台认得的算法类型，
+        # global.json 的 openapi_exposed_algorithms；缺省/为空则全量暴露
+        exposed = app_config.load_global_settings().get("openapi_exposed_algorithms")
+        if exposed:
+            all_types = [t for t in all_types if t in exposed]
+
         items = []
 
         for dtype in all_types:

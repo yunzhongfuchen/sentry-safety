@@ -76,12 +76,15 @@ class WebhookChannel(AlarmPushChannel):
         if self.token:
             headers["Authorization"] = self.token
         try:
-            resp = requests.post(
-                self.url,
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers=headers,
-                timeout=self.timeout,
-            )
+            # 内网 webhook 不走系统代理（HTTP_PROXY/HTTPS_PROXY），避免本机代理工具劫持
+            with requests.Session() as session:
+                session.trust_env = False
+                resp = session.post(
+                    self.url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers=headers,
+                    timeout=self.timeout,
+                )
         except Exception as e:
             self._log(f"Alarm push {event_id} to {self.url} failed: {e}", "error")
             return False
