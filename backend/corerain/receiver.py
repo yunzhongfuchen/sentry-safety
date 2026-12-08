@@ -186,3 +186,39 @@ async def corerain_stats():
 async def corerain_latest(stream_id: str = ""):
     """调试用：回看某一路最新一帧的原始检测框（归一化坐标）"""
     return cache.snapshot(stream_id)
+
+
+@router.get("/api/corerain/thumb/{stream_id:path}")
+async def corerain_thumb(stream_id: str):
+    """调试用：回传卡侧缩略图（NV12 -> JPEG）。
+
+    这张图与同一封 payload 里的检测框**严格同帧**，是排查「框和画面
+    是否同步」的唯一可靠基准：把它和 ``/cameras/{id}/stream`` 的画面
+    做内容比对，就能量出框相对画面滞后（或超前）了多少。
+    响应头 ``X-Arrival-Ts`` 是本机收到该封的时刻。
+    """
+    from fastapi import Response
+
+    item = cache.peek_full(stream_id, max_age=10.0)
+    if item is None:
+        return {"error": "no payload"}
+    ts, boxes, thumb = item
+    if not thumb:
+        return {"error": "no thumb in payload"}
+    try:
+        import cv2
+        import numpy as np
+
+        w, h, data = thumb
+        need = w * h * 3 // 2
+        if w <= 0 or h <= 0 or len(data) < need:
+            return {"error": "bad thumb size"}
+        arr = np.frombuffer(data[:need], dtype=np.uint8).reshape(h * 3 // 2, w)
+        bgr = cv2.cvtColor(arr, cv2.COLOR_YUV2BGR_NV12)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        if not ok:
+            return {"error": "encode failed"}
+    except Exception as exc:  # 调试端点，失败不影响主链路
+        return {"error": f"decode failed: {exc}"}
+    return Response(content=buf.tobytes(), media_type="image/jpeg",
+                    headers={"X-Arrival-Ts": f"{ts:.3f}", "X-Age": f"{time.time() - ts:.3f}"})

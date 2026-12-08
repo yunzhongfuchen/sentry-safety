@@ -143,7 +143,9 @@ class WorkerService:
             return OnDemandCapture(camera_id, source,
                                    idle_close_s=self._capture_idle_close_s,
                                    read_interval_s=self._capture_read_interval_s)
-        return CameraCapture(camera_id, source)
+        # 平台点播窗口只有 5–25 秒：断流后必须快速重连才能抢到下一次窗口，
+        # 所以重连退避封顶 3s、无帧判定 8s（默认 30s/20s 会整段错过窗口）。
+        return CameraCapture(camera_id, source, reconnect_max=3.0, read_stale_s=8.0)
 
     def _ensure_capture(self, spec: dict):
         cam = spec["camera_id"]

@@ -12,6 +12,9 @@ class FakeRemote:
         self.submitted = []
         self.busy = set()
 
+    def is_remote(self, camera_id):
+        return True
+
     def is_busy(self, camera_id, dtype):
         return (camera_id, dtype) in self.busy
 
@@ -189,3 +192,42 @@ def test_online_remote_camera_not_throttled(monkeypatch):
     det._process_remote_camera("cam1")
     assert len(remote.submitted) == 2          # interval reached
     assert det._remote_offline_fails == {}
+
+
+def test_force_remote_probe_bypasses_grid(monkeypatch):
+    """补流成功后立刻捅一次探测：不受采样网格门闩限制。"""
+    import backend.safety_detection.detector_core as dc
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(dc.time, "time", lambda: clock["t"])
+
+    remote = FakeRemote()
+    det = _detector({"fire": _schedule("fire", interval=10.0)}, remote)
+    det._remote_grid["cam1"] = 9999.0          # 网格门闩还远未到期
+
+    assert det.force_remote_probe("cam1") is True
+    assert len(remote.submitted) == 1
+    assert det._remote_grid["cam1"] == 9999.0  # 不改网格
+
+
+def test_force_remote_probe_skips_busy_types(monkeypatch):
+    """同类型已有请求在飞时不再重复发。"""
+    import backend.safety_detection.detector_core as dc
+
+    monkeypatch.setattr(dc.time, "time", lambda: 1000.0)
+    remote = FakeRemote()
+    remote.busy.add(("cam1", "fire"))
+    det = _detector({"fire": _schedule("fire")}, remote)
+
+    assert det.force_remote_probe("cam1") is False
+    assert remote.submitted == []
+
+
+def test_force_remote_probe_ignores_local_camera():
+    """本地解码相机没有远端适配器，不能补探测。"""
+    remote = FakeRemote()
+    det = _detector({"fire": _schedule("fire")}, remote)
+    det.remote_detector = None
+
+    assert det.force_remote_probe("cam1") is False
+    assert remote.submitted == []

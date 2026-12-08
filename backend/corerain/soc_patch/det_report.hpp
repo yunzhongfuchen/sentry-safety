@@ -11,7 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -64,7 +65,6 @@ public:
             return;
         }
         enabled_.store(true);
-        thread_ = std::thread(&DetReporter::loop, this);
     }
 
     bool enabled() const { return enabled_.load(); }
@@ -80,6 +80,7 @@ public:
         if (!enabled_.load()) {
             return;
         }
+
         char head[160];
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::system_clock::now().time_since_epoch())
@@ -89,8 +90,8 @@ public:
                       stream_id.c_str(), static_cast<unsigned long long>(seq),
                       static_cast<long long>(now_ms));
 
-        std::string payload(head);
-        payload.reserve(128 + boxes.size() * 96);
+        std::string base(head);
+        base.reserve(128 + boxes.size() * 96);
         char item[192];
         for (size_t i = 0; i < boxes.size(); ++i) {
             const auto& b = boxes[i];
@@ -101,14 +102,22 @@ public:
                           static_cast<double>(b.confidence),
                           static_cast<double>(b.x), static_cast<double>(b.y),
                           static_cast<double>(b.w), static_cast<double>(b.h));
-            payload += item;
+            base += item;
         }
-        payload += "]";
+        base += "]";
 
-        if (frame != nullptr && frame->valid()) {
-            long long last = last_thumb_ms_.load();
+        // 框走主通道：小包高频（几十毫秒一封），必须畅通
+        publish(stream_id, base + "}");
+
+        // 缩略图走独立通道：640 宽 NV12 base64 约 1.4MB，在卡到主机这条
+        // 往返约 50ms 的链路上要占用几百毫秒（TCP 窗口限制）。混在框通道里
+        // 会把整条通道堵住，密框场景下上报频率直接掉到 1/3（实测戴口罩
+        // 那路 12Hz 掉到 5.8Hz，最长间隔 811ms，主画面框就一跳一跳的）。
+        if (frame != nullptr && frame->valid() && !boxes.empty()) {
+            Channel& tch = channelFor(stream_id + "#thumb");
+            long long last = tch.last_thumb_ms.load();
             if (now_ms - last >= kThumbIntervalMs &&
-                last_thumb_ms_.compare_exchange_strong(last, now_ms)) {
+                tch.last_thumb_ms.compare_exchange_strong(last, now_ms)) {
                 int thumb_w = 0;
                 int thumb_h = 0;
                 std::string thumb = makeThumb(*frame, thumb_w, thumb_h);
@@ -116,46 +125,84 @@ public:
                     char meta[80];
                     std::snprintf(meta, sizeof(meta), ",\"thumb_w\":%d,\"thumb_h\":%d,\"thumb\":\"",
                                   thumb_w, thumb_h);
-                    payload += meta;
-                    payload += thumb;
-                    payload += "\"";
+                    // 带上同一帧的框，后端判告警时框与证据图仍然同帧
+                    std::string with_thumb = base;
+                    with_thumb += meta;
+                    with_thumb += thumb;
+                    with_thumb += "\"}";
+                    publish(stream_id + "#thumb", std::move(with_thumb));
                 }
             }
         }
-        payload += "}";
-
-        std::lock_guard<std::mutex> lock(mtx_);
-        // 只保留最新一帧：POST 吞吐跟不上 25fps 时（实测积压 700ms+），
-        // 队列里的旧条目只会让后端把几秒前的框当成当前的框，表现为
-        // 告警类型与证据帧完全对不上。后端只需要最新结果，中间帧丢弃无影响。
-        if (!queue_.empty()) {
-            dropped_.fetch_add(queue_.size());
-            queue_.clear();
-        }
-        queue_.emplace_back(std::move(payload));
-        cv_.notify_one();
     }
 
     void stop()
     {
-        if (!enabled_.load()) {
+        if (!enabled_.exchange(false)) {
             return;
         }
-        enabled_.store(false);
-        cv_.notify_all();
-        if (thread_.joinable()) {
-            thread_.join();
+        std::vector<Channel*> all;
+        {
+            std::lock_guard<std::mutex> lock(chans_mtx_);
+            for (auto& kv : chans_) {
+                all.push_back(kv.second.get());
+            }
+        }
+        for (Channel* ch : all) {
+            {
+                std::lock_guard<std::mutex> lock(ch->mtx);
+                ch->stop_flag = true;
+            }
+            ch->cv.notify_all();
+        }
+        for (Channel* ch : all) {
+            if (ch->th.joinable()) {
+                ch->th.join();
+            }
         }
     }
 
     uint64_t dropped() const { return dropped_.load(); }
-    uint64_t sent() const { return sent_.load(); }
-    uint64_t failed() const { return failed_.load(); }
+
+    uint64_t sent() const
+    {
+        uint64_t total = 0;
+        std::lock_guard<std::mutex> lock(chans_mtx_);
+        for (const auto& kv : chans_) {
+            total += kv.second->sent.load();
+        }
+        return total;
+    }
+
+    uint64_t failed() const
+    {
+        uint64_t total = 0;
+        std::lock_guard<std::mutex> lock(chans_mtx_);
+        for (const auto& kv : chans_) {
+            total += kv.second->failed.load();
+        }
+        return total;
+    }
 
 private:
-    static constexpr size_t kMaxQueue = 128;
-    // 缩略图限频：后端判定 5 次/秒足够，再多只是浪费带宽
-    static constexpr long long kThumbIntervalMs = 200;
+    // 单路发送通道：每路一条长连接，互不阻塞
+    struct Channel {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::string payload;
+        bool has = false;
+        bool stop_flag = false;
+        std::thread th;
+        std::atomic<uint64_t> sent{0};
+        std::atomic<uint64_t> failed{0};
+        // 本路缩略图限频（多路各自计时，否则四路抢一个全局时间戳）
+        std::atomic<long long> last_thumb_ms{0};
+    };
+
+    // 缩略图限频：证据帧按告警使用，1 秒一张足够。
+    // 缩略图单独走一条通道（stream_id 加 "#thumb" 后缀），后端按前缀匹配
+    // 仍归到该路名下，所以不影响取框逻辑。
+    static constexpr long long kThumbIntervalMs = 1000;
     static constexpr int kThumbWidth = 640;
 
     static std::string base64Encode(const uint8_t* data, size_t len)
@@ -218,7 +265,37 @@ private:
 
     DetReporter() = default;
 
-    void loop()
+    Channel& channelFor(const std::string& stream_id)
+    {
+        std::lock_guard<std::mutex> lock(chans_mtx_);
+        auto it = chans_.find(stream_id);
+        if (it != chans_.end()) {
+            return *it->second;
+        }
+        auto ch = std::make_unique<Channel>();
+        Channel* raw = ch.get();
+        ch->th = std::thread(&DetReporter::sendLoop, this, raw);
+        chans_.emplace(stream_id, std::move(ch));
+        return *raw;
+    }
+
+    // 写入指定通道：只保留最新一封，发送跟不上时丢弃中间帧。后端只需要
+    // 最新结果，积压只会让几秒前的框被当成当前的框。
+    void publish(const std::string& channel_key, std::string payload)
+    {
+        Channel& ch = channelFor(channel_key);
+        {
+            std::lock_guard<std::mutex> lock(ch.mtx);
+            if (ch.has) {
+                dropped_.fetch_add(1);
+            }
+            ch.payload = std::move(payload);
+            ch.has = true;
+        }
+        ch.cv.notify_one();
+    }
+
+    void sendLoop(Channel* ch)
     {
         httplib::Client cli(host_, port_);
         cli.set_connection_timeout(1, 0);
@@ -229,21 +306,23 @@ private:
         while (enabled_.load()) {
             std::string payload;
             {
-                std::unique_lock<std::mutex> lock(mtx_);
-                cv_.wait_for(lock, std::chrono::milliseconds(200), [this]() {
-                    return !queue_.empty() || !enabled_.load();
-                });
-                if (queue_.empty()) {
+                std::unique_lock<std::mutex> lock(ch->mtx);
+                ch->cv.wait_for(lock, std::chrono::milliseconds(500),
+                                [ch]() { return ch->has || ch->stop_flag; });
+                if (ch->stop_flag) {
+                    return;
+                }
+                if (!ch->has) {
                     continue;
                 }
-                payload = std::move(queue_.front());
-                queue_.pop_front();
+                payload = std::move(ch->payload);
+                ch->has = false;
             }
             auto res = cli.Post(path_.c_str(), payload, "application/json");
             if (res && res->status >= 200 && res->status < 300) {
-                sent_.fetch_add(1);
+                ch->sent.fetch_add(1);
             } else {
-                failed_.fetch_add(1);
+                ch->failed.fetch_add(1);
             }
         }
     }
@@ -253,11 +332,7 @@ private:
     int port_ = 80;
     std::atomic<bool> enabled_{false};
     std::atomic<uint64_t> dropped_{0};
-    std::atomic<uint64_t> sent_{0};
-    std::atomic<uint64_t> failed_{0};
-    std::atomic<long long> last_thumb_ms_{0};
-    std::deque<std::string> queue_;
-    std::mutex mtx_;
-    std::condition_variable cv_;
-    std::thread thread_;
+    // sent()/failed() 是 const 方法但需要统计各通道，故声明为 mutable
+    mutable std::mutex chans_mtx_;
+    std::map<std::string, std::unique_ptr<Channel>> chans_;
 };

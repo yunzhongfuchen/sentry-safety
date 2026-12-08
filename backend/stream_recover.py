@@ -7,6 +7,8 @@ frame_age_s 超过阈值），认为上游可能已停止推流；此时调用�
 - 取帧恢复后自动清零计时；
 - 平台受理（body code=0）后立刻重连该路 reader：旧连接是在流起来之前打开的，
   上游起播之后它也收不到新帧，只有重连才能把流吃进来；
+- 远端托管相机没有本地 reader：平台受理后立刻补一次 /detect（force_remote_probe），
+  抢在上游停推之前把流吃进来；
 
 - 仍未恢复则按重试间隔再次触发；连续失败达阈值后按指数退避（封顶）；
 - 新加入/刚启动的相机先经过一个"阈值"宽限期，避免启动瞬间误触发。
@@ -45,13 +47,18 @@ class StreamRecoverMonitor:
                  http_timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
                  restart_cooldown_s: float = DEFAULT_RESTART_COOLDOWN_S,
                  session=None,
+                 detector=None,
                  now_fn=time.time):
         self._camera_manager = camera_manager
+        self._detector = detector
         self._settings_provider = settings_provider
         self._check_interval_s = max(1.0, float(check_interval_s))
         self._http_timeout_s = max(0.5, float(http_timeout_s))
         self._restart_cooldown_s = max(1.0, float(restart_cooldown_s))
-        self._session = session or requests.Session()
+        session = session or requests.Session()
+        # 内网恢复请求不走系统代理（HTTP_PROXY/HTTPS_PROXY），避免本机代理工具劫持
+        session.trust_env = False
+        self._session = session
         self._now = now_fn
         self._first_seen: dict = {}
         self._last_trigger: dict = {}
@@ -177,9 +184,23 @@ class StreamRecoverMonitor:
                        "" if accepted else " (platform rejected)")
         # 平台只是"触发上游起播"，本地 reader 此时往往还挂着一条开工时打开的旧连接，
         # 拿不到新帧；重连一次才能把已经起播的流吃进来。
-        # 远端托管的相机没有本地 reader（解码在 worker 侧按需拉），不用重连。
-        if accepted and restart_reader:
-            self._restart_reader(camera_id)
+        # 远端托管的相机没有本地 reader（解码在 worker 侧按需拉），改为立刻补一次探测。
+        if accepted:
+            if restart_reader:
+                self._restart_reader(camera_id)
+            else:
+                self._force_probe(camera_id)
+
+    def _force_probe(self, camera_id: str) -> None:
+        """远端相机：平台刚受理点播，立刻捅一次 /detect，抢在上游停推之前取帧。"""
+        force = getattr(self._detector, "force_remote_probe", None)
+        if not callable(force):
+            return
+        try:
+            if force(camera_id):
+                logger.warning("stream recover: camera %s probe forced after play", camera_id)
+        except Exception as e:
+            logger.warning("stream recover: force probe failed for %s: %s", camera_id, e)
 
     def _restart_reader(self, camera_id: str) -> None:
         stop = getattr(self._camera_manager, "stop_camera", None)

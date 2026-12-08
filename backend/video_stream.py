@@ -5,6 +5,7 @@
 
 import threading
 import time
+import os
 import logging
 from typing import Dict, Optional
 from queue import Queue, Empty
@@ -30,9 +31,15 @@ class VideoStreamBuffer:
         self._fps = 0
         self._frame_count = 0
         self._last_time = time.time()
+        # 新帧通知：帧到达时唤醒所有等待的 MJPEG 连接（广播，避免多客户端互抢信号）
+        self._cond = threading.Condition(self._lock)
 
     def put(self, frame: np.ndarray, quality: int = 85) -> bool:
-        """添加帧到缓冲区"""
+        """添加帧到缓冲区
+
+        JPEG 编码放在锁外：编码 720p 约 10ms，若持锁执行会阻塞所有
+        读取该缓冲区的 MJPEG 连接，进而把推送节拍拖出源帧间隔。
+        """
         try:
             # 非阻塞放入，如果满了就丢弃最旧的
             if self._queue.full():
@@ -42,11 +49,15 @@ class VideoStreamBuffer:
                     pass
             self._queue.put_nowait(frame)
 
-            with self._lock:
+            jpeg = self._encode_jpeg(frame, quality)
+
+            with self._cond:
                 self._latest_frame = frame
                 self._frame_seq += 1
                 self._frame_count += 1
-                self._encode_jpeg(frame, quality)
+                if jpeg is not None:
+                    self._latest_jpeg = jpeg
+                    self._jpeg_seq = self._frame_seq
 
                 # 计算 FPS
                 now = time.time()
@@ -55,19 +66,18 @@ class VideoStreamBuffer:
                     self._frame_count = 0
                     self._last_time = now
 
+                self._cond.notify_all()
             return True
-        except:
+        except Exception:
             return False
 
-    def _encode_jpeg(self, frame: np.ndarray, quality: int) -> None:
-        """缓存当前帧的 JPEG 字节，避免每个 HTTP 客户端独立编码。"""
+    def _encode_jpeg(self, frame: np.ndarray, quality: int) -> Optional[bytes]:
+        """编码为 JPEG 字节（在锁外调用），失败时返回 None 保留上一帧。"""
         try:
-            _, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
-            if _:
-                self._latest_jpeg = jpeg.tobytes()
-                self._jpeg_seq = self._frame_seq
+            ok, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+            return jpeg.tobytes() if ok else None
         except Exception:
-            self._latest_jpeg = None
+            return None
 
     def get(self) -> Optional[np.ndarray]:
         """获取一帧"""
@@ -92,6 +102,17 @@ class VideoStreamBuffer:
         with self._lock:
             return self._jpeg_seq, self._latest_jpeg
 
+    def wait_jpeg(self, last_seq: int, timeout: float = 0.05) -> tuple:
+        """等待新帧到达（最多 timeout 秒），返回 (seq, jpeg)。
+
+        多客户端共享同一缓冲区时用条件变量广播：一次 notify_all 唤醒所有
+        连接，各自取同一帧推送，不会互相抢信号导致某个客户端退化成定时轮询。
+        """
+        with self._cond:
+            if self._jpeg_seq == last_seq:
+                self._cond.wait(timeout)
+            return self._jpeg_seq, self._latest_jpeg
+
     def get_fps(self) -> float:
         """获取当前 FPS"""
         with self._lock:
@@ -109,7 +130,12 @@ class MJPEGStreamServer:
         self._buffers: Dict[str, VideoStreamBuffer] = {}
         self._raw_buffers: Dict[str, VideoStreamBuffer] = {}
         self._lock = threading.Lock()
-        self._quality = 85
+        # JPEG 质量：85 时 720x1280 单帧约 155KB、24fps 约 30Mbps，
+        # 浏览器解码与内网带宽都吃紧；75 画质差异不可见，带宽降约三分之一。
+        try:
+            self._quality = max(50, min(95, int(os.environ.get("MJPEG_QUALITY", "75"))))
+        except ValueError:
+            self._quality = 75
         self._max_fps = 30
 
     def register_camera(self, camera_id: str, buffer_size: int = 3):
@@ -134,13 +160,12 @@ class MJPEGStreamServer:
         Args:
             raw: True 更新原始帧缓冲区，False 更新标注帧缓冲区
         """
+        # 只在这把全局锁内取缓冲区引用：编码耗时约 10ms，持锁会让其他相机的
+        # 帧更新和已建立的 MJPEG 连接一起排队。
         with self._lock:
-            if raw:
-                if camera_id in self._raw_buffers:
-                    self._raw_buffers[camera_id].put(frame, quality=self._quality)
-            else:
-                if camera_id in self._buffers:
-                    self._buffers[camera_id].put(frame, quality=self._quality)
+            buffer = (self._raw_buffers if raw else self._buffers).get(camera_id)
+        if buffer is not None:
+            buffer.put(frame, quality=self._quality)
 
     def _placeholder_frame(self) -> bytes:
         """生成黑屏占位帧，避免无帧时 HTTP 连接挂起导致浏览器并发槽耗尽"""
@@ -175,7 +200,8 @@ class MJPEGStreamServer:
                 time.sleep(0.1)
                 continue
 
-            seq, jpeg = buffer.get_latest_jpeg_with_seq()
+            # 等待新帧到达；50ms 超时兜底，避免极端情况下连接假死
+            seq, jpeg = buffer.wait_jpeg(last_seq, timeout=0.05)
             if jpeg is not None and seq != last_seq:
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' +
@@ -186,9 +212,6 @@ class MJPEGStreamServer:
                 # 缓冲区存在但尚无帧（摄像头连接中或读帧失败），发送一次占位帧
                 yield self._placeholder_frame()
                 placeholder_sent = True
-
-            # 短轮询，降低 CPU 占用同时保证低延迟
-            time.sleep(0.02)
     
     def generate_multi_view(self, camera_ids: list, layout: str = 'grid'):
         """

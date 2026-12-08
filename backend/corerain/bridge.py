@@ -63,6 +63,14 @@ class CorerainBridge:
         # 原来 2.0 秒的容忍度会让几秒前的框落到当前帧上（素材 4 秒换场景时
         # 表现为记录类型与证据帧完全对不上）。
         self.max_age = max_age
+        # 主画面画框时对卡侧结果的容忍度。不能用 0.3 秒：卡侧上报是
+        # 「全局单一队列 + 200ms 节拍」，四路轮流发，每路约 0.8 秒才有一封，
+        # 0.3 秒超时会让框周期性消失（实测 0.5 秒内 13 次调用有 8 次取不到）。
+        # 默认 1.2 秒覆盖四路轮转周期，取不到新结果的帧沿用上一封。
+        try:
+            self.display_max_age = float(os.environ.get("CORERAIN_DISPLAY_MAX_AGE", "1.2"))
+        except ValueError:
+            self.display_max_age = 1.2
         # 后端解码 /infer 流时，帧到达本地比卡侧推理完那一刻晚约 1 秒
         # （编码 → mediamtx 转发 → 解码缓冲）。而卡侧结果几乎零延迟到达，
         # 直接用「最新框」配「最新帧」等于把 1 秒前的检测画到现在的画面上。
@@ -156,7 +164,7 @@ class CorerainBridge:
         if not stream_id:
             return None
         self.overlay_calls += 1
-        item = cache.peek(stream_id, max_age=0.3)
+        item = cache.peek(stream_id, max_age=self.display_max_age)
         if item is None:
             self.overlay_none += 1
             return None

@@ -12,8 +12,15 @@ from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 
-# RTSP 默认使用 TCP 传输，避免 WSL2 / 某些网络环境下 UDP 丢包导致超时
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+# RTSP 默认使用 TCP 传输，避免 WSL2 / 某些网络环境下 UDP 丢包导致超时。
+# nobuffer / low_delay / max_delay=0 用来抑制 FFmpeg 的预读缓冲：
+# 不加这几个参数时，拉流端会把收到的包全部堆进内部队列，而读取侧按
+# 目标帧率一帧一帧取，队列永远消化不完，画面延迟会稳定在数秒量级。
+# 对监控来说「慢几秒」比「偶尔丢一帧」严重得多，所以优先低延迟。
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0",
+)
 
 import cv2
 import numpy as np
@@ -130,6 +137,8 @@ class CameraState:
     reader_error_count: int = 0
     # 下次允许重连的时间戳（指数退避节奏；0 = 立即可重连）
     next_reopen_time: float = 0.0
+    # 读帧节拍的绝对截止时间（0 = 尚未初始化），用于消除累积漂移
+    next_read_deadline: float = 0.0
     # local decode suspended flag (remote worker owns inference for this camera)
     local_decode_suspended: bool = False
     # 切换视频源的过渡期截止时间：期间协调线程不得插手启停（避免读到旧源）
@@ -154,6 +163,12 @@ class CameraManager:
         self._global_frame_callback: Optional[Callable[[str, np.ndarray], None]] = None
         self._main_camera_id: Optional[str] = None
         self.decode_scheduler = DecodeScheduler(self, num_workers=4)
+        # 读帧时是否丢弃 OpenCV 内部积压（见 _read_latest）。默认开启：
+        # 不开的话画面会比真实时间慢 5~6 秒，卡侧检测结果与画面对不上。
+        # 设 CAMERA_CHASE_LATEST=0 可退回旧的 cap.read() 行为。
+        self._chase_latest = os.environ.get(
+            "CAMERA_CHASE_LATEST", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
 
     def register_camera(self, config: CameraConfig) -> bool:
         """注册摄像头"""
@@ -230,7 +245,7 @@ class CameraManager:
             state.running = False
 
         # 先停止帧读取线程，避免在释放 cap 时发生 use-after-release
-        self._stop_reader_thread(camera_id)
+        reader_thread = self._stop_reader_thread(camera_id)
 
         # 给 DecodeScheduler worker 留出时间完成当前任务
         time.sleep(0.15)
@@ -241,15 +256,16 @@ class CameraManager:
 
             state = self._cameras[camera_id]
             with state.lock:
-                if state.cap:
-                    state.cap.release()
-                    state.cap = None
+                cap = state.cap
+                state.cap = None
                 # 停止线程后清空检测命中帧缓存
                 state.detection_frames.clear()
 
             state.status = CameraStatus.IDLE
-            logger.info(f"Camera {camera_id} stopped")
-            return True
+
+        self._defer_release(camera_id, cap, reader_thread)
+        logger.info(f"Camera {camera_id} stopped")
+        return True
 
     def set_local_decode(self, camera_id: str, enabled: bool) -> bool:
         """挂起/恢复主机本地解码（不改变摄像头的启用状态）。
@@ -284,7 +300,7 @@ class CameraManager:
                 return
             state.running = False
 
-        self._stop_reader_thread(camera_id)
+        reader_thread = self._stop_reader_thread(camera_id)
         # 给 DecodeScheduler worker 留出时间完成当前任务后再释放 cap
         time.sleep(0.15)
 
@@ -293,11 +309,11 @@ class CameraManager:
             if state is None:
                 return
             with state.lock:
-                if state.cap:
-                    state.cap.release()
-                    state.cap = None
+                cap = state.cap
+                state.cap = None
             state.decode_queued = False
 
+        self._defer_release(camera_id, cap, reader_thread)
         logger.info(f"Camera {camera_id} local decode suspended")
 
     def is_local_decode_transitioning(self, camera_id: str) -> bool:
@@ -335,10 +351,14 @@ class CameraManager:
             logger.info(f"Camera {camera_id} reader thread started")
 
     def _stop_reader_thread(self, camera_id: str):
-        """停止帧读取线程并清空残留帧"""
+        """停止帧读取线程并清空残留帧，返回 reader 线程对象（供延后释放 cap 判断）
+
+        注意：join 只等 1 秒。cap.read() 最长会阻塞 NET_STREAM_TIMEOUT_MS（20s），
+        所以返回的线程很可能仍然活着——此时绝不能在调用方 release cap。
+        """
         with self._lock:
             if camera_id not in self._cameras:
-                return
+                return None
             state = self._cameras[camera_id]
             state.reader_stop.set()
             reader_thread = state.reader_thread
@@ -358,6 +378,39 @@ class CameraManager:
         with self._lock:
             if camera_id in self._cameras:
                 self._cameras[camera_id].reader_thread = None
+
+        return reader_thread
+
+    def _defer_release(self, camera_id: str, cap, reader_thread) -> None:
+        """释放 VideoCapture：reader 线程还在跑时延后到它退出后再释放。
+
+        cv2 的 read 会阻塞最长 20 秒，若主线程此时 release，FFmpeg 会在另一个线程
+        访问已释放的上下文，实测表现为 SEGV / "Fatal Python error: Aborted"（无
+        Python 栈）。延迟释放把这次跨线程 UAF 消掉，代价是旧连接晚几秒关闭。
+        """
+        if cap is None:
+            return
+
+        def _release() -> None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+        if reader_thread is None or not reader_thread.is_alive():
+            _release()
+            return
+
+        def _wait_and_release() -> None:
+            deadline = time.time() + 35.0
+            while reader_thread.is_alive() and time.time() < deadline:
+                time.sleep(0.2)
+            logger.warning(f"Camera {camera_id} 旧 reader 已退出，延后释放 cap")
+            _release()
+
+        threading.Thread(
+            target=_wait_and_release, daemon=True, name=f"cap-release-{camera_id}"
+        ).start()
 
     def _reader_loop(self, camera_id: str):
         """reader 线程入口：内部循环抛出任何意外异常（如退避计算溢出）时
@@ -386,12 +439,59 @@ class CameraManager:
         return 1.0
 
     def _pace_reader(self, camera_id: str, state) -> None:
-        """按目标间隔休眠，摄像头停止时快速退出。"""
-        deadline = time.time() + self._reader_interval(camera_id)
-        while time.time() < deadline:
+        """按绝对节拍限制读帧速率（25 FPS 即严格 40ms 周期），摄像头停止时快速退出。
+
+        原实现是 ``deadline = now + interval`` 配 ``sleep(0.02)`` 轮询：sleep 实际
+        粒度约 20~21ms，两轮就是 40~42ms、偶发拖到 60ms，且每帧重新以 now 起算，
+        处理耗时会持续叠加。结果周期变成 ~42ms（≈23.8 FPS），而源是 25 FPS，
+        显示端表现为每秒固定掉一帧、画面一顿一顿。
+        这里改为在上一帧截止时间上累加固定间隔，并按剩余时间精确睡眠。
+        """
+        interval = self._reader_interval(camera_id)
+        now = time.time()
+        # 首次运行、切换主画面（间隔 1s <-> 40ms）或长时间暂停后恢复：重新对齐节拍
+        if state.next_read_deadline <= 0 or abs(state.next_read_deadline - now) > 2 * interval:
+            state.next_read_deadline = now + interval
+        else:
+            state.next_read_deadline += interval
+
+        while True:
+            remaining = state.next_read_deadline - time.time()
+            if remaining <= 0:
+                # 落后超过一个周期（读帧阻塞/调度抖动）：重置节拍，避免连读追赶
+                if -remaining > interval:
+                    state.next_read_deadline = time.time()
+                return
             if state.reader_stop.is_set() or not state.running:
                 return
-            time.sleep(0.02)
+            time.sleep(min(remaining, 0.005))
+
+    def _read_latest(self, cap) -> Tuple[bool, Optional[np.ndarray]]:
+        """读取最新一帧，先丢弃 OpenCV 内部积压。
+
+        OpenCV 的 FFmpeg 后端会把收到的包全部堆进内部队列，而
+        ``CAP_PROP_BUFFERSIZE`` 对它不起作用。读取侧如果严格按目标帧率
+        一帧一帧取（主画面 25 FPS、非主画面 1 FPS），队列永远消化不完：
+
+        * 非主画面按 1 FPS 读、源是 25 FPS，每秒多积压 24 帧，队列无限增长；
+        * 主画面 25 FPS 与源持平，但网络抖动留下的积压也不会自己消失。
+
+        实测同一路 RTSP：ffmpeg 直读延迟仅 0.05 秒，OpenCV 读却稳定在
+        5~6 秒。画面比检测结果旧数秒，主画面就会出现「框和画面对不上」。
+
+        这里在 retrieve 前连续 grab：队列里有货时 grab 在微秒级返回，等
+        网络时则要几十毫秒，用它判断是否已追到最新。追上之后每帧仍然只
+        grab 一次，开销与原来的 ``read()`` 等价。
+        """
+        if not self._chase_latest:
+            return cap.read()
+        for _ in range(32):
+            t0 = time.time()
+            if not cap.grab():
+                return False, None
+            if time.time() - t0 > 0.005:
+                break
+        return cap.retrieve()
 
     def _reader_loop_inner(self, camera_id: str):
         """独立帧读取线程：持续从 cap 读取最新帧，丢弃旧帧。
@@ -423,7 +523,7 @@ class CameraManager:
                 continue
 
             try:
-                ret, frame = cap.read()
+                ret, frame = self._read_latest(cap)
             except Exception as e:
                 logger.debug(f"Camera {camera_id} reader read exception: {e}")
                 ret, frame = False, None
@@ -994,7 +1094,14 @@ class CameraManager:
         try:
             self._open_capture(camera_id)
         except Exception as e:
-            logger.error(f"Camera {camera_id} reopen failed: {e}")
+            logger.error(
+                f"Camera {camera_id} reopen failed: {e}", exc_info=True
+            )
+        else:
+            logger.info(
+                f"Camera {camera_id} reopened successfully "
+                f"(source={getattr(state.config, 'source', '')})"
+            )
 
 
 class CameraConfigLoader:

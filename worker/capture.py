@@ -23,19 +23,25 @@ class CameraCapture:
 
     def __init__(self, camera_id: str, source: str, cv2_module=None,
                  reconnect_min: float = 1.0, reconnect_max: float = 30.0,
-                 open_timeout_ms: int = 5000):
+                 open_timeout_ms: int = 5000, read_stale_s: float = 20.0):
         self.camera_id = camera_id
         self.source = source
         self._cv2 = cv2_module or _default_cv2()
         self._reconnect_min = float(reconnect_min)
         self._reconnect_max = float(reconnect_max)
         self._open_timeout_ms = int(open_timeout_ms)
+        # 读超时看门狗阈值：超过这么久没有新帧就强制释放连接重连。
+        # cap.read() 在上游停推时会永久阻塞（不报错也不返回），没有看门狗线程就再也醒不过来。
+        self._read_stale_s = max(1.0, float(read_stale_s))
         self._lock = threading.Lock()
         self._latest = None
         self._latest_ts = 0.0
         self._seq = 0
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._watchdog: Optional[threading.Thread] = None
+        self._cap = None
+        self._activity_ts = 0.0
         self._connected = False
 
     # -- 生命周期 -------------------------------------------------------
@@ -45,6 +51,8 @@ class CameraCapture:
         self._running = True
         self._thread = threading.Thread(target=self._loop, name=f"cap-{self.camera_id}", daemon=True)
         self._thread.start()
+        self._watchdog = threading.Thread(target=self._watch_stale, name=f"cap-wd-{self.camera_id}", daemon=True)
+        self._watchdog.start()
 
     def stop(self, timeout: float = 3.0) -> None:
         self._running = False
@@ -52,6 +60,13 @@ class CameraCapture:
         if t is not None:
             t.join(timeout=timeout)
         self._thread = None
+        self._watchdog = None
+        cap, self._cap = self._cap, None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
 
     # -- 读取 -----------------------------------------------------------
     def latest(self) -> Tuple[Optional["object"], int]:
@@ -80,6 +95,16 @@ class CameraCapture:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         except Exception:
             pass
+        # 后端支持时让底层自己超时，配合看门狗形成双保险
+        for name, value in (("CAP_PROP_OPEN_TIMEOUT_MSEC", self._open_timeout_ms),
+                            ("CAP_PROP_READ_TIMEOUT_MSEC", int(self._read_stale_s * 1000))):
+            prop = getattr(cv2, name, None)
+            if prop is None:
+                continue
+            try:
+                cap.set(prop, value)
+            except Exception:
+                pass
         return cap
 
     def _loop(self) -> None:
@@ -95,6 +120,8 @@ class CameraCapture:
                     self._connected = True
                 delay = self._reconnect_min
                 logger.info("相机已连接: %s (%s)", self.camera_id, self.source)
+                self._cap = cap
+                self._activity_ts = time.time()
                 while self._running:
                     ret, frame = cap.read()
                     if not ret or frame is None:
@@ -102,6 +129,7 @@ class CameraCapture:
                     with self._lock:
                         self._latest = frame
                         self._latest_ts = time.time()
+                        self._activity_ts = time.time()
                         self._seq += 1
             except Exception as e:
                 if self._running:
@@ -109,6 +137,8 @@ class CameraCapture:
             finally:
                 with self._lock:
                     self._connected = False
+                if self._cap is cap:
+                    self._cap = None
                 try:
                     if cap is not None:
                         cap.release()
@@ -121,6 +151,23 @@ class CameraCapture:
                 time.sleep(min(0.2, delay - slept))
                 slept += 0.2
             delay = min(self._reconnect_max, max(self._reconnect_min, delay * 2))
+
+    def _watch_stale(self) -> None:
+        """看门狗：长时间没有新帧就释放 cap，把阻塞在 read() 的采集线程踹回重连分支。"""
+        tick = min(1.0, self._read_stale_s / 4.0)
+        while self._running:
+            time.sleep(tick)
+            cap = self._cap
+            if cap is None or not self._running:
+                continue
+            age = time.time() - self._activity_ts
+            if age <= self._read_stale_s:
+                continue
+            logger.warning("相机 %s 已 %.0fs 无新帧，释放连接触发重连", self.camera_id, age)
+            try:
+                cap.release()
+            except Exception:
+                pass
 
 
 
@@ -137,7 +184,8 @@ class OnDemandCapture:
     def __init__(self, camera_id: str, source: str, cv2_module=None,
                  idle_close_s: float = 3.0, open_timeout_ms: int = 5000,
                  reconnect_min: float = 1.0, reconnect_max: float = 30.0,
-                 read_interval_s: float = 1.0, catchup_budget_s: float = 0.15):
+                 read_interval_s: float = 1.0, catchup_budget_s: float = 0.15,
+                 read_stale_s: float = 20.0):
         self.camera_id = camera_id
         self.source = source
         self._cv2 = cv2_module or _default_cv2()
@@ -148,14 +196,18 @@ class OnDemandCapture:
         self._reconnect_min = float(reconnect_min)
         self._reconnect_max = float(reconnect_max)
         self._open_timeout_ms = int(open_timeout_ms)
+        # 与 CameraCapture 相同的读超时看门狗：grab()/read() 卡住时靠它释放连接
+        self._read_stale_s = max(1.0, float(read_stale_s))
         self._lock = threading.Lock()
         self._latest = None
         self._latest_ts = 0.0
         self._seq = 0
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._watchdog: Optional[threading.Thread] = None
         self._connected = False
         self._cap = None
+        self._activity_ts = 0.0
         self._demand_until = 0.0
         self._backoff_until = 0.0
         # lazy read: only decode up to the requested frame seq (avoid full-rate idle drain)
@@ -168,6 +220,8 @@ class OnDemandCapture:
         self._running = True
         self._thread = threading.Thread(target=self._loop, name=f"odcap-{self.camera_id}", daemon=True)
         self._thread.start()
+        self._watchdog = threading.Thread(target=self._watch_stale, name=f"odcap-wd-{self.camera_id}", daemon=True)
+        self._watchdog.start()
 
     def stop(self, timeout: float = 3.0) -> None:
         self._running = False
@@ -175,7 +229,25 @@ class OnDemandCapture:
         if t is not None:
             t.join(timeout=timeout)
         self._thread = None
+        self._watchdog = None
         self._close()
+
+    def _watch_stale(self) -> None:
+        """看门狗：连接保持期间长时间没有新帧就释放连接，让阻塞的 grab() 尽快返回。"""
+        tick = min(1.0, self._read_stale_s / 4.0)
+        while self._running:
+            time.sleep(tick)
+            cap = self._cap
+            if cap is None or not self._running:
+                continue
+            age = time.time() - self._activity_ts
+            if age <= self._read_stale_s:
+                continue
+            logger.warning("按需采集 %s 已 %.0fs 无新帧，释放连接触发重连", self.camera_id, age)
+            try:
+                cap.release()
+            except Exception:
+                pass
 
     # -- 读取 -----------------------------------------------------------
     def acquire(self, timeout: float = 5.0) -> Tuple[Optional["object"], int]:
@@ -237,6 +309,16 @@ class OnDemandCapture:
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         except Exception:
             pass
+        # 后端支持时让底层自己超时，配合看门狗形成双保险
+        for name, value in (("CAP_PROP_OPEN_TIMEOUT_MSEC", self._open_timeout_ms),
+                            ("CAP_PROP_READ_TIMEOUT_MSEC", int(self._read_stale_s * 1000))):
+            prop = getattr(cv2, name, None)
+            if prop is None:
+                continue
+            try:
+                cap.set(prop, value)
+            except Exception:
+                pass
         return cap
 
     def _close(self) -> None:
@@ -275,6 +357,7 @@ class OnDemandCapture:
         with self._lock:
             self._latest = frame
             self._latest_ts = time.time()
+            self._activity_ts = time.time()
             self._seq += 1
         return True
 
@@ -305,6 +388,7 @@ class OnDemandCapture:
                         self._backoff_until = 0.0
                     delay = self._reconnect_min
                     logger.info("按需采集已连接: %s (%s)", self.camera_id, self.source)
+                    self._activity_ts = time.time()
                 except Exception as e:
                     self._close()
                     logger.warning("按需采集 %s 连接失败(%s)，%.1fs 后重试", self.camera_id, e, delay)
