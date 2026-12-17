@@ -85,6 +85,29 @@ class XiluApiService:
         }
 
     @classmethod
+    def get_model_statistic(cls) -> List[dict]:
+        models = cls.get_model_page(size=-1)["records"]
+        warning_counts: Dict[str, int] = {}
+        for record in storage.load_records():
+            dtype = record.get("detection_type", "")
+            if dtype:
+                warning_counts[dtype] = warning_counts.get(dtype, 0) + 1
+
+        return [
+            {
+                "version": 0,
+                "createTime": "",
+                "updateTime": "",
+                "modelId": model["modelId"],
+                "modelName": model["modelName"],
+                "modelDes": model["modelDes"],
+                "modelType": model["modelType"],
+                "warningCount": warning_counts.get(model["modelId"], 0),
+            }
+            for model in models
+        ]
+
+    @classmethod
     def get_warning_page(
         cls,
         current: int = 1,

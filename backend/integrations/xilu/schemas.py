@@ -41,6 +41,17 @@ class ModelPageData(BaseModel):
     records: List[ModelItem]
 
 
+class ModelStatisticItem(BaseModel):
+    version: int = 0
+    createTime: str = ""
+    updateTime: str = ""
+    modelId: str
+    modelName: str
+    modelDes: str
+    modelType: str
+    warningCount: int = 0
+
+
 class WarningItem(BaseModel):
     id: str
     cameraId: str
