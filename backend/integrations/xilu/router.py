@@ -35,6 +35,10 @@ async def handle_find_model_page(request: Request):
     return wrap_response(res)
 
 
+async def handle_find_model_statistic():
+    return wrap_response(XiluApiService.get_model_statistic())
+
+
 async def handle_find_warning_page(request: Request):
     data = await _parse_request_data(request)
     size = int(data.get("size", 10))
@@ -79,6 +83,12 @@ router.add_api_route(
     dependencies=[Depends(verify_token)],
 )
 router.add_api_route(
+    "/cvApi/open/api/cv/findModelStatistic",
+    handle_find_model_statistic,
+    methods=["POST", "GET"],
+    dependencies=[Depends(verify_token)],
+)
+router.add_api_route(
     "/cvApi/open/api/cv/findCvWarningPage",
     handle_find_warning_page,
     methods=["POST", "GET"],
@@ -103,6 +113,18 @@ router.add_api_route(
 router.add_api_route(
     "/open/api/cv/findModelPage",
     handle_find_model_page,
+    methods=["POST", "GET"],
+    dependencies=[Depends(verify_token)],
+)
+router.add_api_route(
+    "/open/api/cv/findModelStatistic",
+    handle_find_model_statistic,
+    methods=["POST", "GET"],
+    dependencies=[Depends(verify_token)],
+)
+router.add_api_route(
+    "/video-ai/v1/cv/findModelStatistic",
+    handle_find_model_statistic,
     methods=["POST", "GET"],
     dependencies=[Depends(verify_token)],
 )

@@ -18,6 +18,7 @@
 | 1 | 查询模型列表 | `/open/api/cv/findModelPage` |
 | 2 | 查询报警列表 | `/open/api/cv/findCvWarningPage` |
 | 3 | 查询报警数量 | `/open/api/cv/findCvWarningNumber` |
+| 4 | 查询模型报警统计 | `/video-ai/v1/cv/findModelStatistic` |
 | 附 | 报警快照图片 | `/cvApi/open/api/cv/warning/image/{报警ID}.jpg` |
 
 ## 鉴权
@@ -168,7 +169,101 @@ curl -X POST "http://192.168.1.10:8111/open/api/cv/findModelPage" \
 
 ---
 
-## 2. 查询报警列表
+## 2. 查询模型报警统计
+
+### 基本信息
+
+```
+Path:   /video-ai/v1/cv/findModelStatistic
+        /cvApi/open/api/cv/findModelStatistic
+        /open/api/cv/findModelStatistic
+Method: POST / GET
+描述:   返回当前对外暴露的模型列表及各模型的历史报警记录条数
+```
+
+三个路径等价，均使用统一鉴权。接口无请求参数，返回模型顺序与 `findModelPage` 一致，并受同一套 `openapi_exposed_algorithms` 白名单控制。
+
+### 响应 data 字段
+
+`data` 为数组，每个元素字段如下：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `version` | int | 版本号，当前固定 `0` |
+| `createTime` | string | 模型创建时间；当前配置未保存该元数据，返回空字符串 |
+| `updateTime` | string | 模型更新时间；当前配置未保存该元数据，返回空字符串 |
+| `modelId` | string | 模型标识（即系统内部检测类型 key，如 `fire`） |
+| `modelName` | string | 模型名称，如 `明火` |
+| `modelDes` | string | 模型描述 |
+| `modelType` | string | 模型类型编码，映射同 `findModelPage` |
+| `warningCount` | int | 该模型对应的报警记录条数，统计全部历史记录 |
+
+> `warningCount` 按 `records.json` 中的记录条数统计，不是目标框数量；没有报警记录的模型返回 `0`。
+
+### 请求示例
+
+```bash
+curl -X POST "http://192.168.1.10:8111/video-ai/v1/cv/findModelStatistic"
+```
+
+### 响应示例
+
+```json
+{
+  "requestId": "0d3a99b7-2f0e-4b56-9a1c-8f6d21e7c004",
+  "code": 0,
+  "state": 200,
+  "msg": null,
+  "timestamp": "1763958300000",
+  "data": [
+    {
+      "version": 0,
+      "createTime": "",
+      "updateTime": "",
+      "modelId": "fire",
+      "modelName": "明火",
+      "modelDes": "明火检测算法",
+      "modelType": "fire_recog",
+      "warningCount": 12
+    },
+    {
+      "version": 0,
+      "createTime": "",
+      "updateTime": "",
+      "modelId": "smoke",
+      "modelName": "烟雾",
+      "modelDes": "烟雾检测算法",
+      "modelType": "smoke_recog",
+      "warningCount": 5
+    },
+    {
+      "version": 0,
+      "createTime": "",
+      "updateTime": "",
+      "modelId": "helmet",
+      "modelName": "未戴安全帽",
+      "modelDes": "未戴安全帽检测算法",
+      "modelType": "helmet_recog",
+      "warningCount": 3
+    },
+    {
+      "version": 0,
+      "createTime": "",
+      "updateTime": "",
+      "modelId": "crowd_ge3",
+      "modelName": "涉爆车间大于等于3人",
+      "modelDes": "涉爆车间大于等于3人检测算法",
+      "modelType": "crowd_ge3_recog",
+      "warningCount": 1
+    }
+  ],
+  "success": true
+}
+```
+
+---
+
+## 3. 查询报警列表
 
 ### 基本信息
 
@@ -304,7 +399,7 @@ GET /cvApi/open/api/cv/warning/image/{报警ID}.jpg
 
 ---
 
-## 3. 查询报警数量
+## 4. 查询报警数量
 
 ### 基本信息
 
@@ -368,3 +463,4 @@ curl -X POST "http://192.168.1.10:8111/open/api/cv/findCvWarningNumber"
 | `findCvWarningPage` 的 `treeId` 参数 | 不参与过滤 | 单租户部署，无组织树，传参将被忽略 |
 | 响应中的审计/扩展字段 | 不返回 | 规范示例中的 `version/createUser/createTime/updateTime/enterpriseName/longitude` 等字段本系统不返回（其示例值均为 null，不影响业务） |
 | 报警快照接口 | 额外提供 | 规范外能力，用于对端拉取报警图片 |
+| `findModelStatistic` | 额外提供 | 规范外能力，返回各模型历史报警记录条数 |
